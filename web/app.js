@@ -11,7 +11,7 @@ const S = {
 
 const $ = (id) => document.getElementById(id);
 const API_BASE_URL = (window.YUN_API_BASE_URL || '').replace(/\/+$/, '');
-const TABS = ['face', 'stats', 'history', 'task', 'run', 'schedule', 'route', 'mapcfg', 'config'];
+const TABS = ['face', 'stats', 'history', 'task', 'run', 'schedule', 'route', 'nodes', 'mapcfg', 'config'];
 
 /* 后端时间戳是 Unix 秒，这里统一格式化为本地 YYYY-MM-DD HH:MM:SS。 */
 function fmtTs(ts) {
@@ -705,6 +705,7 @@ function tabFromUrl() {
 function activateTab(which) {
   if (which !== 'face' && $('edit').open) closeEdit();
   if (which !== 'task' && $('taskDlg').open) $('taskDlg').close();
+  if (which !== 'nodes' && $('nodeDlg') && $('nodeDlg').open) $('nodeDlg').close();
   for (const k of TABS) {
     const active = k === which;
     const tab = $('tab-' + k);
@@ -748,6 +749,7 @@ function switchTab(which, updateUrl = true) {
   if (which === 'run') return Promise.all([loadRunOptions(), loadRuns()]);
   if (which === 'schedule') return loadSchedules();
   if (which === 'route') return loadRouteMeta();
+  if (which === 'nodes') return loadNodes();
   if (which === 'mapcfg') return loadMapConfig();
   if (which === 'config') return loadControlConfig();
 }
@@ -1186,14 +1188,21 @@ function renderConfigHint() {
   const p = R.project;
   if (!p) return;
   const td = (p.task_dirs || []).map(d => `${d.name}(${d.files})`).join('、') || '无';
+  const nodeLabel = escHtml(p.node_name || '本机直连');
+  const nodeBadge = p.node_enabled === false
+    ? `<span class="badge b-warn">节点：${nodeLabel}（已停用）</span>`
+    : `<span class="badge b-dim">节点：${nodeLabel}</span>`;
   $('rHint').innerHTML =
-    (p.token ? '<span class="badge b-ok">token 已就绪</span>'
-             : '<span class="badge b-warn">token 为空</span> 真实运行前需点『登录』；离线演练不需要') +
+    (p.token ? '<span class="badge b-ok">token 已就绪</span> '
+             : '<span class="badge b-warn">token 为空</span> 真实运行前需点『登录』；离线演练不需要 ') +
+    nodeBadge + ' ' +
+    `<a href="javascript:void(0)" onclick="switchTab('nodes')" style="font-size:12px">切换节点</a>` +
     `<div class="hint" style="margin-top:6px">
-       项目：${p.path}<br>
-       配置：${p.config || '（缺 config.ini）'}<br>
-       账号：${p.student || '—'}　学校：${p.school || '—'}　设备：${p.device || '—'}<br>
-       任务表目录：${td}${R.multiTask ? '<br>⚠ 该目录有多个表，项目将<b>随机</b>挑一个' : ''}
+       项目：${escHtml(p.path)}<br>
+       配置：${escHtml(p.config || '（缺 config.ini）')}<br>
+       账号：${escHtml(p.student || '—')}　学校：${escHtml(p.school || '—')}　设备：${escHtml(p.device || '—')}<br>
+       出口代理：${escHtml(p.proxy || 'direct')}<br>
+       任务表目录：${escHtml(td)}${R.multiTask ? '<br>⚠ 该目录有多个表，项目将<b>随机</b>挑一个' : ''}
      </div>`;
 }
 
@@ -1349,7 +1358,11 @@ function renderRunList() {
     <div class="runitem ${r.id === R.cur ? 'active' : ''}" onclick="viewRun('${r.id}')">
       <span class="st st-${r.status}">${statusLabel(r)}</span>
       <div class="run-description">
-        <div>${r.id}　<span class="meta">${r.mode === 'dry' ? '离线演练' : '真实运行'}</span></div>
+        <div>${r.id}　<span class="meta">${r.mode === 'dry' ? '离线演练' : '真实运行'}</span>${
+          r.failover_from
+            ? ` <span class="badge b-warn" title="主节点触发 HTTP 405，已自动故障切换">${escHtml(r.failover_from)} → ${escHtml(r.node_name || '')}</span>`
+            : (r.node_name ? ` <span class="badge b-dim">${escHtml(r.node_name)}</span>` : '')
+        }</div>
         <div class="meta">${r.project || ''} · ${r.task_folder || '?'}/${r.task_file || '随机'}
           · ${r.elapsed}s${r.returncode !== null ? ' · 退出码 ' + r.returncode : ''}</div>
         <div class="meta">开始 ${fmtRunTime(r.started)}${r.ended ? ' · 结束 ' + fmtRunTime(r.ended) : ''}</div>
@@ -2359,6 +2372,279 @@ async function saveControlConfig() {
     $('configStatus').textContent = `保存成功 ${j.student || '主项目'} · ${new Date().toLocaleTimeString()}`;
     log(`已保存 ${j.student || '主项目'} 的 config.ini`);
   } catch (e) { $('configStatus').textContent = '保存失败：' + e.message; }
+}
+
+function escHtml(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/* ================================================================ 多节点出口管理 */
+const ND = { nodes: [], accounts: [], autoFailover: true, editingId: '' };
+
+function nodeProbeBadge(probe) {
+  if (!probe) return '<span class="badge b-dim">未检测</span>';
+  const st = probe.waf_status || '';
+  if (st === 'ok') {
+    const ms = probe.latency_ms != null ? ` · ${probe.latency_ms}ms` : '';
+    return `<span class="badge b-ok">${escHtml(probe.waf_label || '正常')}${ms}</span>`;
+  }
+  if (st === 'blocked_405') {
+    return `<span class="badge b-err">${escHtml(probe.waf_label || 'WAF 405 拦截')}</span>`;
+  }
+  if (st === 'unreachable' || st === 'http_error') {
+    return `<span class="badge b-warn">${escHtml(probe.waf_label || '不可达')}</span>`;
+  }
+  return `<span class="badge b-dim">${escHtml(probe.waf_label || '未知')}</span>`;
+}
+
+function applyNodesData(j) {
+  ND.nodes = Array.isArray(j.nodes) ? j.nodes : [];
+  ND.accounts = Array.isArray(j.accounts) ? j.accounts : [];
+  ND.autoFailover = Boolean(j.auto_failover_405);
+  renderNodes();
+}
+
+async function loadNodes() {
+  try {
+    const j = await api('/api/nodes');
+    applyNodesData(j);
+    $('nodeStatusMsg').textContent = `已加载 ${ND.nodes.length} 个节点、${ND.accounts.length} 个账号 · ${new Date().toLocaleTimeString()}`;
+  } catch (e) {
+    $('nodeStatusMsg').textContent = '加载节点信息失败：' + e.message;
+    log('加载节点信息失败：' + e.message);
+  }
+}
+
+function renderNodes() {
+  const cb = $('nodeAutoFailover');
+  if (cb) cb.checked = ND.autoFailover;
+
+  const enabledCount = ND.nodes.filter(n => n.enabled).length;
+  const blockedCount = ND.nodes.filter(n => n.last_probe && n.last_probe.waf_status === 'blocked_405').length;
+  const okCount = ND.nodes.filter(n => n.last_probe && n.last_probe.waf_status === 'ok').length;
+  $('nodeSummary').innerHTML =
+    `<span class="badge b-dim">节点 ${ND.nodes.length}（启用 ${enabledCount}）</span>` +
+    (okCount ? `<span class="badge b-ok">健康 ${okCount}</span>` : '') +
+    (blockedCount ? `<span class="badge b-err">405 拦截 ${blockedCount}</span>` : '') +
+    `<span class="badge b-dim">账号 ${ND.accounts.length}</span>`;
+
+  const cards = $('nodeCards');
+  if (!ND.nodes.length) {
+    cards.innerHTML = '<div class="hint">暂无节点配置</div>';
+  } else {
+    cards.innerHTML = ND.nodes.map(n => {
+      const p = n.last_probe;
+      const ipLine = p && (p.egress_ip || p.egress_region)
+        ? `出口：${escHtml(p.egress_ip || '—')}${p.egress_region ? ' · ' + escHtml(p.egress_region) : ''}`
+        : (p && p.detail ? `详情：${escHtml(p.detail)}` : '点击“检测”查看出口 IP 与 WAF 连通状态');
+      const checkedLine = p && p.checked_at ? `检测于 ${fmtTs(p.checked_at)}` : '';
+      return `
+      <div class="node-card${n.enabled ? '' : ' is-disabled'}">
+        <div class="node-card-head">
+          <span class="node-card-title">${escHtml(n.name)}</span>
+          <span class="badge ${n.builtin ? 'b-dim' : 'b-ok'}">${n.builtin ? '本机直连' : '代理节点'}</span>
+          <span class="badge ${n.enabled ? 'b-ok' : 'b-warn'}">${n.enabled ? '已启用' : '已停用'}</span>
+          ${nodeProbeBadge(p)}
+        </div>
+        <div class="node-card-meta">
+          <div class="mono">ID: ${escHtml(n.id)}　地址: ${escHtml(n.proxy_display || n.proxy)}</div>
+          <div>${ipLine}</div>
+          <div>已分配 <b>${n.account_count || 0}</b> 个账号 · <b>${n.schedule_count || 0}</b> 个启用定时${n.note ? ' · ' + escHtml(n.note) : ''}</div>
+          ${checkedLine ? `<div class="hint">${checkedLine}</div>` : ''}
+        </div>
+        <div class="node-card-actions">
+          <button type="button" class="btn-xs primary" onclick="probeNodes('${escHtml(n.id)}')">检测</button>
+          <button type="button" class="btn-xs" onclick="openNodeDialog('${escHtml(n.id)}')">编辑</button>
+          <button type="button" class="btn-xs" onclick="toggleNode('${escHtml(n.id)}', ${n.enabled ? 'false' : 'true'})">${n.enabled ? '停用' : '启用'}</button>
+          ${n.builtin ? '' : `<button type="button" class="btn-xs danger" onclick="deleteNode('${escHtml(n.id)}')">删除</button>`}
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  // 批量迁移下拉框
+  const fromSel = $('nodeMigrateFrom'), toSel = $('nodeMigrateTo');
+  if (fromSel && toSel) {
+    const prevFrom = fromSel.value || '*';
+    const prevTo = toSel.value || '';
+    fromSel.innerHTML = '<option value="*">全部账号</option>' +
+      ND.nodes.map(n => `<option value="${escHtml(n.id)}">${escHtml(n.name)}（${n.account_count || 0}）</option>`).join('');
+    toSel.innerHTML = ND.nodes.map(n => `<option value="${escHtml(n.id)}">${escHtml(n.name)}${n.enabled ? '' : '（已停用）'}</option>`).join('');
+    if ([...fromSel.options].some(o => o.value === prevFrom)) fromSel.value = prevFrom;
+    if ([...toSel.options].some(o => o.value === prevTo)) toSel.value = prevTo;
+  }
+
+  // 账号分配表
+  const tbody = $('nodeAccountRows');
+  if (!ND.accounts.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="hint" style="text-align:center;padding:16px">未发现账号项目</td></tr>';
+  } else {
+    tbody.innerHTML = ND.accounts.map(acc => {
+      const stu = acc.student || acc.name || '';
+      const optsHtml = ND.nodes.map(n =>
+        `<option value="${escHtml(n.id)}"${acc.node_id === n.id ? ' selected' : ''}>${escHtml(n.name)}${n.enabled ? '' : '（已停用）'}</option>`
+      ).join('') + (acc.node_id === '__custom__'
+        ? `<option value="__custom__" selected>${escHtml(acc.node_name)}</option>` : '');
+      const probe = (ND.nodes.find(n => n.id === acc.node_id) || {}).last_probe;
+      const curBadge = acc.node_enabled === false
+        ? `<span class="badge b-warn">${escHtml(acc.node_name)}（停用）</span>`
+        : (probe && probe.waf_status === 'blocked_405'
+          ? `<span class="badge b-err">${escHtml(acc.node_name)}（405）</span>`
+          : `<span class="badge b-ok">${escHtml(acc.node_name)}</span>`);
+      return `
+      <tr>
+        <td class="mono"><b>${escHtml(stu)}</b></td>
+        <td>${escHtml(acc.school || '—')}</td>
+        <td>${acc.token ? '<span class="badge b-ok">有 token</span>' : '<span class="badge b-warn">空</span>'}</td>
+        <td>${acc.schedule_count || 0} 个</td>
+        <td>${curBadge}</td>
+        <td>
+          <select aria-label="选择 ${escHtml(stu)} 的运行节点" onchange="assignAccountNode('${escHtml(stu)}', this.value)">
+            ${optsHtml}
+          </select>
+        </td>
+      </tr>`;
+    }).join('');
+  }
+}
+
+function openNodeDialog(id = '') {
+  ND.editingId = id || '';
+  const n = id ? ND.nodes.find(x => x.id === id) : null;
+  $('nodeDlgTitle').textContent = n ? `编辑节点：${n.name}` : '新增代理节点';
+  $('ndId').value = n ? n.id : '';
+  $('ndId').disabled = Boolean(n);
+  $('ndName').value = n ? n.name : '';
+  $('ndProxy').value = n ? (n.builtin ? 'direct' : n.proxy) : '';
+  $('ndProxy').disabled = Boolean(n && n.builtin);
+  $('ndNote').value = n ? (n.note || '') : '';
+  $('ndEnabled').checked = n ? Boolean(n.enabled) : true;
+  $('ndErr').textContent = '';
+  $('nodeDlg').showModal();
+}
+
+async function saveNodeDialog() {
+  $('ndErr').textContent = '';
+  const payload = {
+    id: $('ndId').value.trim(),
+    name: $('ndName').value.trim(),
+    proxy: $('ndProxy').value.trim(),
+    note: $('ndNote').value.trim(),
+    enabled: $('ndEnabled').checked,
+  };
+  try {
+    const j = await api('/api/nodes', { action: 'save_node', node: payload });
+    applyNodesData(j);
+    $('nodeDlg').close();
+    const msg = `已保存节点「${j.node.name}」` + (j.synced_accounts ? `，同步更新了 ${j.synced_accounts} 个账号` : '');
+    $('nodeStatusMsg').textContent = msg;
+    log('🌐 ' + msg);
+  } catch (e) {
+    $('ndErr').textContent = e.message;
+  }
+}
+
+async function deleteNode(id) {
+  const n = ND.nodes.find(x => x.id === id);
+  if (!confirm(`确定删除节点「${n ? n.name : id}」？\n绑定到该节点的账号将自动回退至本机直连。`)) return;
+  try {
+    const j = await api('/api/nodes', { action: 'delete_node', id });
+    applyNodesData(j);
+    const msg = `已删除节点 ${id}` + (j.reset_accounts ? `（${j.reset_accounts} 个账号已回退至本机直连）` : '');
+    $('nodeStatusMsg').textContent = msg;
+    log('🗑 ' + msg);
+  } catch (e) { alert('删除失败：' + e.message); }
+}
+
+async function toggleNode(id, enabled) {
+  try {
+    const j = await api('/api/nodes', { action: 'toggle_node', id, enabled });
+    applyNodesData(j);
+    const msg = `节点「${j.node.name}」已${enabled ? '启用' : '停用'}`;
+    $('nodeStatusMsg').textContent = msg;
+    log('🌐 ' + msg);
+  } catch (e) { alert('切换状态失败：' + e.message); }
+}
+
+async function saveNodeSettings() {
+  const auto = $('nodeAutoFailover').checked;
+  try {
+    const j = await api('/api/nodes', { action: 'set_settings', auto_failover_405: auto });
+    applyNodesData(j);
+    const msg = `已${auto ? '开启' : '关闭'}「遇到 HTTP 405 自动故障切换」`;
+    $('nodeStatusMsg').textContent = msg;
+    log('🛡️ ' + msg);
+  } catch (e) { alert('保存策略失败：' + e.message); }
+}
+
+async function probeNodes(id = '*') {
+  $('nodeStatusMsg').textContent = id === '*' ? '正在并发检测所有节点出口 IP 与 WAF 状态…' : `正在检测节点 ${id}…`;
+  try {
+    const j = await api('/api/nodes', { action: 'probe', id });
+    applyNodesData(j);
+    const entries = Object.values(j.probes || {});
+    const summary = entries.map(p => `${p.node_id}: ${p.waf_label}`).join('；');
+    $('nodeStatusMsg').textContent = `检测完成（${new Date().toLocaleTimeString()}）：${summary}`;
+    log('🔎 节点检测：' + summary);
+  } catch (e) {
+    $('nodeStatusMsg').textContent = '检测失败：' + e.message;
+    log('节点检测失败：' + e.message);
+  }
+}
+
+async function assignAccountNode(student, nodeId) {
+  if (!nodeId || nodeId === '__custom__') return;
+  const acc = ND.accounts.find(a => (a.student || a.name) === student);
+  try {
+    const j = await api('/api/nodes', {
+      action: 'assign',
+      student,
+      config: acc ? acc.config : '',
+      node_id: nodeId,
+    });
+    applyNodesData(j);
+    const msg = `账号 ${student} 已切换至节点「${j.node.name}」（立即生效）`;
+    $('nodeStatusMsg').textContent = msg;
+    log('🔀 ' + msg);
+  } catch (e) {
+    alert('分配节点失败：' + e.message);
+    await loadNodes();
+  }
+}
+
+async function balanceAccountNodes(healthyOnly) {
+  const label = healthyOnly ? '仅健康且已启用的节点' : '所有已启用的节点';
+  if (!confirm(`确定按定时任务负载，将全部账号一键均衡分配到${label}？`)) return;
+  try {
+    const j = await api('/api/nodes', { action: 'balance', healthy_only: Boolean(healthyOnly) });
+    applyNodesData(j);
+    const dist = (j.targets || []).map(n => `${n.name}: ${j.distribution[n.id] || 0}`).join('，');
+    const msg = `均衡分配完成（变更 ${j.changed}/${j.total} 个账号）：${dist}`;
+    $('nodeStatusMsg').textContent = msg;
+    log('⚖️ ' + msg);
+  } catch (e) { alert('均衡分配失败：' + e.message); }
+}
+
+async function migrateAccountNodes() {
+  const fromId = $('nodeMigrateFrom').value;
+  const toId = $('nodeMigrateTo').value;
+  if (!toId) { alert('请选择目标节点'); return; }
+  if (fromId === toId) { alert('来源节点与目标节点相同'); return; }
+  const fromName = fromId === '*' ? '全部账号' : ((ND.nodes.find(n => n.id === fromId) || {}).name || fromId);
+  const toName = (ND.nodes.find(n => n.id === toId) || {}).name || toId;
+  if (!confirm(`确定将「${fromName}」下的账号全部迁移到「${toName}」？`)) return;
+  try {
+    const j = await api('/api/nodes', { action: 'migrate', from_node_id: fromId, to_node_id: toId });
+    applyNodesData(j);
+    const msg = `已迁移 ${j.migrated} 个账号至「${j.to_node.name}」`;
+    $('nodeStatusMsg').textContent = msg;
+    log('🚚 ' + msg);
+  } catch (e) { alert('迁移失败：' + e.message); }
 }
 
 boot();

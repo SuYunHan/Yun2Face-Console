@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import configparser
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Optional
 
 from yun_http import YunClient, profile_from_conf
 
@@ -18,7 +19,8 @@ class AccountContext:
     client: YunClient
 
     @classmethod
-    def from_config(cls, config_path: str) -> "AccountContext":
+    def from_config(cls, config_path: str,
+                    proxy_override: Optional[str] = None) -> "AccountContext":
         resolved = os.path.abspath(os.path.normpath(config_path))
         if not os.path.isfile(resolved):
             raise FileNotFoundError(f"配置文件不存在: {resolved}")
@@ -30,8 +32,11 @@ class AccountContext:
         legacy_uuid = conf.get("User", "legacy_uuid", fallback="").strip().lower() in {
             "1", "true", "yes", "y",
         }
+        profile = profile_from_conf(conf)
+        if proxy_override is not None:
+            profile = replace(profile, proxy=proxy_override.strip())
         client = YunClient(
-            profile_from_conf(conf),
+            profile,
             base_url=conf.get("Yun", "school_host", fallback=""),
             legacy_uuid=legacy_uuid,
         )

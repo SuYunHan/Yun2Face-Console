@@ -21,6 +21,7 @@ import gzip
 import hashlib
 import json
 import logging
+import os
 import random as _random_module
 import time
 import uuid as _uuid
@@ -70,6 +71,29 @@ def safe_snippet(text: Any, limit: int = 200) -> str:
     import hashlib
     digest = hashlib.sha256(s.encode("utf-8", "replace")).hexdigest()[:8]
     return f"<非 JSON 响应 {len(s.encode('utf-8', 'replace'))}B sha256:{digest}>"
+
+
+def mask_proxy_url(proxy: str) -> str:
+    """脱敏代理 URL 中的认证凭据（user:pass@host -> user:***@host）。"""
+    p = (proxy or "").strip()
+    if not p or p.lower() in ("direct", "none", "off"):
+        return p
+    try:
+        parsed = urlparse(p)
+        if parsed.username is None and parsed.password is None:
+            return p
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{parsed.port}" if parsed.port is not None else ""
+        if parsed.password is not None:
+            auth = f"{parsed.username or ''}:***@"
+        else:
+            auth = f"{parsed.username}@"
+        scheme = f"{parsed.scheme}://" if parsed.scheme else ""
+        return f"{scheme}{auth}{host}{port}{parsed.path or ''}"
+    except Exception:  # noqa: BLE001
+        return "***"
 
 
 class HttpStatusException(YunError):
@@ -355,6 +379,7 @@ class DeviceProfile:
     cipherkey_encrypted: str = ""  # 登录/学校目录旧路线使用的固定 SM2 密文
     public_key: bytes = b""
     private_key: bytes = b""
+    proxy: str = ""  # 账号级出口代理（如 http://127.0.0.1:8888）；direct/none 表示强制本机直连
 
     def sm2box(self, need_private: bool = False) -> SM2Box:
         if not self.public_key:
@@ -430,6 +455,8 @@ def profile_from_conf(conf: configparser.ConfigParser) -> DeviceProfile:
         cipherkey_encrypted=conf.get("Yun", "cipherkeyencrypted", fallback=""),
         public_key=_b64(conf.get("Yun", "PublicKey", fallback="")),
         private_key=_b64(conf.get("Yun", "PrivateKey", fallback="")),
+        proxy=(os.environ.get("YUN_PROXY_OVERRIDE", "").strip()
+               or (conf.get("Yun", "proxy", fallback="") or "").strip()),
     )
 
 
@@ -500,11 +527,18 @@ class _FakeResponse:
         self.text = text
 
 
-def _new_session() -> requests.Session:
+def _new_session(proxy: str = "") -> requests.Session:
     """创建一个与 App 网络层头部对齐、但 CookieJar 独立的 Session。"""
     session = requests.Session()
     session.headers.clear()
     session.headers.update({"User-Agent": _DEFAULT_UA, "Accept-Encoding": "gzip"})
+    p = (proxy or "").strip()
+    if p.lower() in ("direct", "none", "off"):
+        session.trust_env = False
+        session.proxies = {}
+    elif p:
+        session.trust_env = False
+        session.proxies = {"http": p, "https": p}
     return session
 
 
@@ -575,7 +609,7 @@ class YunClient:
         # 每个客户端拥有自己的 Session/CookieJar，避免多账号认证状态串用。
         # 注入 transport 的离线测试不创建无用 Session；需要时仍可显式注入。
         self.session = session if session is not None else (
-            _new_session() if transport is None else None)
+            _new_session(profile.proxy) if transport is None else None)
         self.transport = transport or self._session_transport
         self.rng = rng
         self._now = now or (lambda: int(time.time()))

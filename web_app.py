@@ -32,9 +32,11 @@ if os.name == "nt" and os.path.isdir(_LIB) and _LIB not in sys.path:
 
 import core  # noqa: E402
 import face_check  # noqa: E402
+import node_manager  # noqa: E402
 import task_tools  # noqa: E402
 import web_shared as route_web  # noqa: E402
 from account_context import AccountContext  # noqa: E402
+from yun_http import mask_proxy_url  # noqa: E402
 from flask import Flask, jsonify, request  # noqa: E402
 from PIL import Image  # noqa: E402
 from werkzeug.exceptions import BadRequest, HTTPException  # noqa: E402
@@ -71,6 +73,7 @@ CFG = {
 
 RUN_DATA_DIR = os.path.join(HERE, "web_data", "runs")
 SCHEDULES_FILE = os.path.join(RUN_DATA_DIR, "schedules.json")
+NODES_FILE = os.path.join(HERE, "web_data", "nodes.json")
 _RUN_MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
 _RUN_DAY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.json$")
 HISTORY_DIR = os.path.join(HERE, "students_history")
@@ -279,10 +282,11 @@ def clear_finished_runs() -> None:
 
 
 def _mask_line(line: str) -> str:
-    """日志脱敏：token / sign 之类的值不原样显示。"""
+    """日志脱敏：token / sign / 代理凭据之类的值不原样显示。"""
     line = re.sub(r'(?i)("?token"?\s*[:=]\s*")([^"]{4,})(")',
                   lambda m: m.group(1) + m.group(2)[:4] + "***" + m.group(3), line)
     line = re.sub(r"(?i)(token为[:：]\s*)(\S{4})\S*", r"\1\2***", line)
+    line = re.sub(r"(?i)((?:https?|socks5h?)://[^:/\s@]+):[^@\s/]+@", r"\1:***@", line)
     return line
 
 
@@ -358,6 +362,11 @@ def _watcher(run_id: str) -> None:
         run["status"] = "done"
     else:
         run["status"] = "failed"
+    if run.get("mode") != "dry" and run.get("node_id"):
+        if node_manager.is_http_405_error(tail):
+            node_manager.record_node_405(run["node_id"], "运行日志捕获 HTTP 405")
+        elif run["status"] == "done":
+            node_manager.record_node_ok(run["node_id"])
     _persist_run(run)
     # 单表运行结束就清掉临时目录（失败/被停止也一样）。
     _cleanup_task_pick(run.get("pick_dir"))
@@ -555,10 +564,26 @@ def start_run(opts: Dict[str, Any]) -> Dict[str, Any]:
         if not os.path.isfile(cfgp):
             raise ValueError(f"配置文件不存在: {cfgp}")
         notes = []
+        store = node_manager.load_nodes_store(NODES_FILE)
+        primary_proxy = node_manager.read_account_proxy(cfgp)
+        active_node = node_manager.match_node_for_proxy(store, primary_proxy)
+        proxy_override: Optional[str] = None
+        failover_from = ""
         if opts.get("mode") != "dry":
             renewal = ensure_real_credentials(cfgp)
+            if renewal.get("node"):
+                active_node = renewal["node"]
+            if renewal.get("proxy_override"):
+                proxy_override = renewal["proxy_override"]
+            if renewal.get("failover_from"):
+                failover_from = str(renewal["failover_from"])
+                notes.append(f"节点「{failover_from}」触发 HTTP 405，已自动故障切换至「{active_node['name']}」")
+            else:
+                notes.append(f"出口节点：{active_node['name']}")
             if renewal.get("renewed"):
                 notes.append("已自动续期凭据；" + str(renewal.get("reason", "")))
+        else:
+            notes.append(f"配置节点：{active_node['name']}（离线演练不发网络）")
 
         # 先分配 run_id（单表临时目录要用它），校验失败时只浪费一个编号。
         run_id = f"r{next(_RUN_SEQ)}"
@@ -590,6 +615,10 @@ def start_run(opts: Dict[str, Any]) -> Dict[str, Any]:
         env["PYTHONUNBUFFERED"] = "1"          # 否则日志会攒到进程结束才出来
         env["PYTHONIOENCODING"] = "utf-8"
         env.pop("PYTHONPATH", None)            # 用项目自己的环境，别混入本工具的 lib
+        if proxy_override is not None:
+            env["YUN_PROXY_OVERRIDE"] = proxy_override
+        else:
+            env.pop("YUN_PROXY_OVERRIDE", None)
         try:
             proc = subprocess.Popen(
                 argv, cwd=proj, env=env, stdin=subprocess.DEVNULL,
@@ -607,13 +636,19 @@ def start_run(opts: Dict[str, Any]) -> Dict[str, Any]:
             "config": cfgp, "project": os.path.basename(account_dir),
             "student": opts.get("student") or "",
             "account_dir": account_dir,
+            "node_id": active_node.get("id", "direct"),
+            "node_name": active_node.get("name", "本机直连"),
+            "failover_from": failover_from,
             "note": note, "verdict": "", "pick_dir": pick_dir,
         }
         threading.Thread(target=_reader, args=(run_id, proc.stdout), daemon=True).start()
         threading.Thread(target=_watcher, args=(run_id,), daemon=True).start()
         _persist_run(RUNS[run_id])
         return {"id": run_id, "argv": argv, "note": note,
-                "task_file": effective_task_file, "task_group": norm_group or None}
+                "task_file": effective_task_file, "task_group": norm_group or None,
+                "node_id": active_node.get("id", "direct"),
+                "node_name": active_node.get("name", "本机直连"),
+                "failover_from": failover_from}
 
 
 def run_view(run_id: str, since: int = 0) -> Dict[str, Any]:
@@ -626,6 +661,8 @@ def run_view(run_id: str, since: int = 0) -> Dict[str, Any]:
             "task_file": run.get("task_file"), "task_group": run.get("task_group"),
             "task_folder": run.get("task_folder"),
             "project": run.get("project"), "config": run.get("config"),
+            "node_id": run.get("node_id", ""), "node_name": run.get("node_name", ""),
+            "failover_from": run.get("failover_from", ""),
             "started": run["started"], "ended": run["ended"],
             "elapsed": round((run["ended"] or time.time()) - run["started"], 1),
             "total_lines": len(lines), "since": since,
@@ -663,6 +700,9 @@ def list_runs() -> List[Dict[str, Any]]:
                     "task_group": run.get("task_group"),
                     "task_folder": run.get("task_folder"),
                     "project": run.get("project"), "config": run.get("config"),
+                    "node_id": run.get("node_id", ""),
+                    "node_name": run.get("node_name", ""),
+                    "failover_from": run.get("failover_from", ""),
                     "note": run.get("note", ""),
                     # 实例列表要显示"运行开始时间"：老记录可能没有 started 字段，
                     # 用 .get 兼容，前端把 None 显示成 "—"。
@@ -1197,7 +1237,40 @@ def persist_login_result(config_name: str, result: tuple) -> None:
         conf.write(fh)
 
 
-def do_login(config_name: str, save_token: bool = False) -> Dict[str, Any]:
+def _call_with_405_failover(config_path: str, fn, *, primary_client=None):
+    """按账号配置执行只读 API；若遇到 HTTP 405 且开启了自动故障切换，自动改走其他健康节点。"""
+    store = node_manager.load_nodes_store(NODES_FILE)
+    primary_proxy = node_manager.read_account_proxy(config_path)
+    primary_node = node_manager.match_node_for_proxy(store, primary_proxy)
+    client0 = primary_client if primary_client is not None else AccountContext.from_config(config_path).client
+    try:
+        res = fn(client0)
+        node_manager.record_node_ok(primary_node["id"])
+        return res
+    except Exception as exc:  # noqa: BLE001
+        if not node_manager.is_http_405_error(exc):
+            raise
+        node_manager.record_node_405(primary_node["id"], str(exc)[:140])
+        if not store.get("auto_failover_405", True):
+            raise
+        last_exc: Exception = exc
+        for cand in node_manager.failover_candidate_nodes(NODES_FILE, primary_proxy):
+            try:
+                res = fn(AccountContext.from_config(config_path, proxy_override=cand["proxy"]).client)
+                node_manager.record_node_ok(cand["id"])
+                return res
+            except Exception as cand_exc:  # noqa: BLE001
+                last_exc = cand_exc
+                if node_manager.is_http_405_error(cand_exc):
+                    node_manager.record_node_405(cand["id"], str(cand_exc)[:140])
+                    continue
+                raise
+        raise last_exc
+
+
+def do_login(config_name: str,
+             save_token: bool = False,
+             proxy_override: Optional[str] = None) -> Dict[str, Any]:
     """在项目环境里跑一次登录并把新 token 写回配置。
 
     为什么要它：真实运行要求 config 里有 token，否则子进程会停在"是否登录"的
@@ -1232,6 +1305,10 @@ def do_login(config_name: str, save_token: bool = False) -> Dict[str, Any]:
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env.pop("PYTHONPATH", None)
+    if proxy_override is not None:
+        env["YUN_PROXY_OVERRIDE"] = proxy_override
+    else:
+        env.pop("YUN_PROXY_OVERRIDE", None)
     try:
         p = subprocess.run([_python_exe(), "-X", "utf8", "-c", snippet],
                            cwd=proj, env=env, capture_output=True, timeout=300)
@@ -1249,32 +1326,92 @@ def do_login(config_name: str, save_token: bool = False) -> Dict[str, Any]:
                 result = None
     if ok and result and save_token:
         persist_login_result(cfgp, result)
+    combined_err = out + "\n" + err
+    if (not ok or result is None) and proxy_override is None and node_manager.is_http_405_error(combined_err):
+        store = node_manager.load_nodes_store(NODES_FILE)
+        primary_proxy = node_manager.read_account_proxy(cfgp)
+        primary_node = node_manager.match_node_for_proxy(store, primary_proxy)
+        node_manager.record_node_405(primary_node["id"], "登录请求触发 HTTP 405")
+        if store.get("auto_failover_405", True):
+            for cand in node_manager.failover_candidate_nodes(NODES_FILE, primary_proxy):
+                retry_res = do_login(cfgp, save_token=save_token, proxy_override=cand["proxy"])
+                if retry_res.get("ok"):
+                    node_manager.record_node_ok(cand["id"])
+                    retry_res["node"] = cand
+                    retry_res["proxy_override"] = cand["proxy"]
+                    retry_res["failover_from"] = primary_node["name"]
+                    return retry_res
     return {"ok": ok and result is not None, "saved": bool(ok and result and save_token),
             "log": _mask_line("\n".join(out.strip().splitlines()[-12:])),
             "error": "" if ok else (err.strip().splitlines() or ["登录失败"])[-1][:200]}
 
 
 def ensure_real_credentials(config_path: str) -> dict:
-    """真实运行前探测凭据；过期或为空时自动登录并写回配置。"""
+    """真实运行前探测凭据与出口节点；token 失效自动续期，HTTP 405 时按策略自动切换健康节点。"""
     conf = configparser.ConfigParser()
     conf.read(config_path, encoding="utf-8")
     token = (conf.get("User", "token", fallback="") or "").strip()
+    store = node_manager.load_nodes_store(NODES_FILE)
+    primary_proxy = node_manager.read_account_proxy(config_path)
+    primary_node = node_manager.match_node_for_proxy(store, primary_proxy)
+
     if not token:
         result = do_login(config_path, save_token=True)
         if not result.get("ok"):
             raise ValueError(result.get("error") or "登录失败，无法获得凭据")
-        return {"renewed": True, "reason": "token为空"}
+        out: Dict[str, Any] = {"renewed": True, "reason": "token为空", "node": result.get("node") or primary_node}
+        if result.get("proxy_override"):
+            out["proxy_override"] = result["proxy_override"]
+            out["failover_from"] = result.get("failover_from") or primary_node["name"]
+        return out
     try:
         # 与 Yun_For_New 构造时相同的准入请求，覆盖真实启动前的凭据校验。
         AccountContext.from_config(config_path).client.post_json("/run/getHomeRunInfo", "")
-        return {"renewed": False}
+        node_manager.record_node_ok(primary_node["id"])
+        return {"renewed": False, "node": primary_node}
     except Exception as exc:  # noqa: BLE001
+        if node_manager.is_http_405_error(exc):
+            node_manager.record_node_405(primary_node["id"], str(exc)[:140])
+            if store.get("auto_failover_405", True):
+                for cand in node_manager.failover_candidate_nodes(NODES_FILE, primary_proxy):
+                    try:
+                        AccountContext.from_config(
+                            config_path, proxy_override=cand["proxy"]
+                        ).client.post_json("/run/getHomeRunInfo", "")
+                        node_manager.record_node_ok(cand["id"])
+                        return {
+                            "renewed": False,
+                            "node": cand,
+                            "proxy_override": cand["proxy"],
+                            "failover_from": primary_node["name"],
+                        }
+                    except Exception as cand_exc:  # noqa: BLE001
+                        if is_auth_failure(cand_exc):
+                            node_manager.record_node_ok(cand["id"])
+                            result = do_login(config_path, save_token=True, proxy_override=cand["proxy"])
+                            if not result.get("ok"):
+                                raise ValueError("凭据已过期，自动续期失败：" + (result.get("error") or "登录失败"))
+                            return {
+                                "renewed": True,
+                                "reason": "凭据已过期",
+                                "node": cand,
+                                "proxy_override": cand["proxy"],
+                                "failover_from": primary_node["name"],
+                            }
+                        if node_manager.is_http_405_error(cand_exc):
+                            node_manager.record_node_405(cand["id"], str(cand_exc)[:140])
+                            continue
+            return {"renewed": False, "node": primary_node, "probe_error": str(exc)[:240]}
         if not is_auth_failure(exc):
-            return {"renewed": False, "probe_error": str(exc)[:240]}
+            return {"renewed": False, "node": primary_node, "probe_error": str(exc)[:240]}
         result = do_login(config_path, save_token=True)
         if not result.get("ok"):
             raise ValueError("凭据已过期，自动续期失败：" + (result.get("error") or "登录失败"))
-        return {"renewed": True, "reason": "凭据已过期"}
+        out = {"renewed": True, "reason": "凭据已过期", "node": result.get("node") or primary_node}
+        if result.get("proxy_override"):
+            out["proxy_override"] = result["proxy_override"]
+            out["failover_from"] = result.get("failover_from") or primary_node["name"]
+        return out
 
 
 def discover_projects() -> List[Dict[str, Any]]:
@@ -1291,6 +1428,7 @@ def discover_projects() -> List[Dict[str, Any]]:
     root = CFG["config_root"]
     out: List[Dict[str, Any]] = []
     seen = set()
+    node_store = node_manager.load_nodes_store(NODES_FILE)
     # 云端布局：students_cofig/<学号>/config.ini
     cands = []
     if os.path.isdir(root):
@@ -1311,7 +1449,9 @@ def discover_projects() -> List[Dict[str, Any]]:
             "name": name, "path": d, "school_dir": school,
             # 账号：优先取 config 里的 [Login] username，取不到就用目录名后缀
             "student": "", "school": "", "host": "", "device": "",
-            "token": False, "task_dirs": [], "error": "",
+            "token": False, "proxy": "direct",
+            "node_id": "direct", "node_name": "本机直连", "node_enabled": True,
+            "task_dirs": [], "error": "",
         }
         tail = name.split("yunForNewVersion-", 1)[-1]
         if tail and tail != name:
@@ -1329,6 +1469,12 @@ def discover_projects() -> List[Dict[str, Any]]:
                 rec["device"] = conf.get("User", "device_name", fallback="")
                 rec["token"] = bool((conf.get("User", "token", fallback="") or "").strip())
                 rec["config"] = ini
+                raw_proxy = (conf.get("Yun", "proxy", fallback="") or "").strip()
+                matched_node = node_manager.match_node_for_proxy(node_store, raw_proxy)
+                rec["proxy"] = mask_proxy_url(matched_node["proxy"])
+                rec["node_id"] = matched_node["id"]
+                rec["node_name"] = matched_node["name"]
+                rec["node_enabled"] = bool(matched_node.get("enabled", True))
             except Exception as exc:  # noqa: BLE001
                 rec["error"] = f"config 读取失败: {type(exc).__name__}: {exc}"[:140]
         else:
@@ -1739,15 +1885,21 @@ def _history_client(student: str):
 
 
 def history_terms(student: str) -> list:
-    response = _history_client(student).post_json("/run/listXnYearXqByStudentId", "")
+    cfg_path = _control_config_path(student)
+    response = _call_with_405_failover(
+        cfg_path, lambda c: c.post_json("/run/listXnYearXqByStudentId", "")
+    )
     if response.get("code") != 200:
         raise ValueError(response.get("msg") or "获取学期失败")
     return response.get("data") or []
 
 
 def history_runs(student: str, table_name: str) -> list:
-    response = _history_client(student).post_json(
-        "/run/crsReocordInfoList", json.dumps({"tableName": table_name}))
+    cfg_path = _control_config_path(student)
+    response = _call_with_405_failover(
+        cfg_path,
+        lambda c: c.post_json("/run/crsReocordInfoList", json.dumps({"tableName": table_name})),
+    )
     if response.get("code") != 200:
         raise ValueError(response.get("msg") or "获取跑步记录失败")
     rows = []
@@ -1757,8 +1909,11 @@ def history_runs(student: str, table_name: str) -> list:
 
 
 def history_detail(student: str, table_name: str, record_id: str) -> dict:
-    text = _history_client(student).post(
-        "/run/crsReocordInfo", json.dumps({"id": str(record_id), "tableName": table_name}))
+    cfg_path = _control_config_path(student)
+    text = _call_with_405_failover(
+        cfg_path,
+        lambda c: c.post("/run/crsReocordInfo", json.dumps({"id": str(record_id), "tableName": table_name})),
+    )
     result = json.loads(text)
     if result.get("code") != 200:
         raise ValueError(result.get("msg") or "获取历史详情失败")
@@ -1844,15 +1999,22 @@ def summarize_semester_runs(term: dict, runs_response: dict, today: date | None 
 
 def fetch_student_statistics(student: str) -> dict:
     cfg_path = _control_config_path(student)
-    client = AccountContext.from_config(cfg_path).client
-    terms_response = client.post_json("/run/listXnYearXqByStudentId", "")
-    if terms_response.get("code") != 200:
-        raise ValueError(terms_response.get("msg") or "获取学期失败")
-    term = select_current_term(terms_response.get("data") or [])
-    runs_response = client.post_json(
-        "/run/crsReocordInfoList", json.dumps({"tableName": term.get("value") or ""}))
-    if runs_response.get("code") != 200:
-        raise ValueError(runs_response.get("msg") or "获取跑步记录失败")
+    primary_client = AccountContext.from_config(cfg_path).client
+
+    def _query(client):
+        terms_response = client.post_json("/run/listXnYearXqByStudentId", "")
+        if terms_response.get("code") != 200:
+            raise ValueError(terms_response.get("msg") or "获取学期失败")
+        term = select_current_term(terms_response.get("data") or [])
+        runs_response = client.post_json(
+            "/run/crsReocordInfoList", json.dumps({"tableName": term.get("value") or ""}))
+        if runs_response.get("code") != 200:
+            raise ValueError(runs_response.get("msg") or "获取跑步记录失败")
+        return term, runs_response
+
+    term, runs_response = _call_with_405_failover(
+        cfg_path, _query, primary_client=primary_client
+    )
     result = summarize_semester_runs(term, runs_response)
     result["student"] = student
     result["table_name"] = term.get("value") or ""
@@ -1875,14 +2037,24 @@ def control_config(student: str = "") -> dict:
     cp = configparser.ConfigParser()
     path = _control_config_path(student)
     cp.read(path, encoding="utf-8")
-    return {sec: {key: (route_web.MASK if key.lower() in route_web.SENSITIVE_KEYS and value
-                        else value) for key, value in cp[sec].items()}
-            for sec in cp.sections()}
+    out: Dict[str, Dict[str, str]] = {}
+    for sec in cp.sections():
+        sec_out: Dict[str, str] = {}
+        for key, value in cp[sec].items():
+            if key.lower() in route_web.SENSITIVE_KEYS and value:
+                sec_out[key] = route_web.MASK
+            elif key.lower() == "proxy" and value:
+                sec_out[key] = mask_proxy_url(value)
+            else:
+                sec_out[key] = value
+        out[sec] = sec_out
+    return out
 
 
 def save_control_config(payload: dict, student: str = "") -> None:
     path = _control_config_path(student)
     cp = configparser.ConfigParser()
+    cp.optionxform = str  # type: ignore[assignment]
     cp.read(path, encoding="utf-8")
     for sec, kv in (payload or {}).items():
         if not sec or sec.lower() == "default":
@@ -1892,7 +2064,15 @@ def save_control_config(payload: dict, student: str = "") -> None:
         for key, value in (kv or {}).items():
             if value in (route_web.KEEP, route_web.MASK):
                 continue
-            cp[sec][str(key).strip()] = "" if value is None else str(value)
+            k_str = str(key).strip()
+            v_str = "" if value is None else str(value)
+            if k_str.lower() == "proxy":
+                existing_val = cp.get(sec, k_str, fallback="")
+                if existing_val and v_str == mask_proxy_url(existing_val):
+                    continue
+                if v_str.strip():
+                    v_str = node_manager.normalize_proxy(v_str)
+            cp[sec][k_str] = v_str
     with open(path, "w", encoding="utf-8") as fh:
         cp.write(fh)
 
@@ -2001,9 +2181,52 @@ def api_get_control_config():
                    config=control_config(student))
 
 
+def _account_schedule_counts() -> Dict[str, int]:
+    """统计每个学号当前已启用的定时任务数量（用于节点负载均衡权重）。"""
+    counts: Dict[str, int] = {}
+    with SCHEDULE_LOCK:
+        for item in SCHEDULES.values():
+            if not item.get("enabled"):
+                continue
+            opts = item.get("options") or {}
+            stu = (opts.get("student") or os.path.basename(opts.get("project") or "") or "").strip()
+            if stu:
+                counts[stu] = counts.get(stu, 0) + 1
+    return counts
+
+
+def _all_node_accounts() -> List[Dict[str, Any]]:
+    counts = _account_schedule_counts()
+    accounts: List[Dict[str, Any]] = []
+    for proj in discover_projects():
+        stu = (proj.get("student") or proj.get("name") or "").strip()
+        item = dict(proj)
+        item["schedule_count"] = counts.get(stu, 0)
+        accounts.append(item)
+    return accounts
+
+
+def _default_probe_host() -> str:
+    for proj in discover_projects():
+        h = (proj.get("host") or "").strip()
+        if h:
+            return h
+    main_ini = os.path.join(CFG["project"], "config.ini")
+    if os.path.isfile(main_ini):
+        cp = configparser.ConfigParser()
+        cp.read(main_ini, encoding="utf-8")
+        return (cp.get("Yun", "school_host", fallback="") or "").strip()
+    return ""
+
+
 @app.get("/api/map-config")
 def api_get_map_config():
     return jsonify({"ok": True, "config": route_web.get_map_config(HERE)})
+
+
+@app.get("/api/nodes")
+def api_get_nodes():
+    return jsonify({"ok": True, **node_manager.build_nodes_overview(NODES_FILE, _all_node_accounts())})
 
 
 @app.get("/api/route-meta")
@@ -2139,6 +2362,79 @@ def api_post_map_config():
         return jsonify({"ok": True, "config": cfg})
     except Exception as exc:  # noqa: BLE001
         return _err(str(exc))
+
+
+@app.post("/api/nodes")
+def api_post_nodes():
+    body = _request_json()
+    act = str(body.get("action") or "").strip()
+    accounts = _all_node_accounts()
+    config_paths = [a["config"] for a in accounts if a.get("config")]
+    try:
+        if act == "save_node":
+            payload = body.get("node") if isinstance(body.get("node"), dict) else body
+            res = node_manager.upsert_node(NODES_FILE, payload, config_paths=config_paths)
+            return jsonify({"ok": True, **res,
+                            **node_manager.build_nodes_overview(NODES_FILE, _all_node_accounts())})
+        if act == "delete_node":
+            res = node_manager.delete_node(NODES_FILE, str(body.get("id") or ""), config_paths=config_paths)
+            return jsonify({"ok": True, **res,
+                            **node_manager.build_nodes_overview(NODES_FILE, _all_node_accounts())})
+        if act == "toggle_node":
+            node = node_manager.toggle_node(NODES_FILE, str(body.get("id") or ""), bool(body.get("enabled")))
+            return jsonify({"ok": True, "node": node,
+                            **node_manager.build_nodes_overview(NODES_FILE, _all_node_accounts())})
+        if act == "set_settings":
+            res = node_manager.set_node_settings(
+                NODES_FILE, auto_failover_405=bool(body.get("auto_failover_405", True)))
+            return jsonify({"ok": True, **res,
+                            **node_manager.build_nodes_overview(NODES_FILE, _all_node_accounts())})
+        if act == "assign":
+            stu = str(body.get("student") or "").strip()
+            cfgp = str(body.get("config") or "").strip()
+            if not cfgp and stu:
+                cfgp = _control_config_path(stu)
+            if not cfgp or not os.path.isfile(cfgp):
+                return _err("找不到对应账号的 config.ini", 404)
+            # 安全检查：只能修改已发现账号目录或主目录下的 config.ini
+            resolved = os.path.abspath(cfgp)
+            allowed_paths = {os.path.abspath(p) for p in config_paths}
+            if resolved not in allowed_paths:
+                return _err("不允许修改非受管配置文件", 403)
+            node = node_manager.assign_account_node(NODES_FILE, resolved, str(body.get("node_id") or ""))
+            return jsonify({"ok": True, "student": stu, "node": node,
+                            **node_manager.build_nodes_overview(NODES_FILE, _all_node_accounts())})
+        if act == "migrate":
+            res = node_manager.migrate_accounts(
+                NODES_FILE, accounts,
+                from_node_id=str(body.get("from_node_id") or "*"),
+                to_node_id=str(body.get("to_node_id") or ""),
+            )
+            return jsonify({"ok": True, **res,
+                            **node_manager.build_nodes_overview(NODES_FILE, _all_node_accounts())})
+        if act == "balance":
+            node_ids = body.get("node_ids") if isinstance(body.get("node_ids"), list) else None
+            res = node_manager.balance_accounts(
+                NODES_FILE, accounts,
+                node_ids=node_ids,
+                healthy_only=bool(body.get("healthy_only", False)),
+            )
+            return jsonify({"ok": True, **res,
+                            **node_manager.build_nodes_overview(NODES_FILE, _all_node_accounts())})
+        if act == "probe":
+            target_host = str(body.get("target_host") or "").strip() or _default_probe_host()
+            probes = node_manager.probe_nodes(
+                NODES_FILE,
+                node_id=str(body.get("id") or "*"),
+                target_host=target_host,
+            )
+            return jsonify({"ok": True, "probes": probes,
+                            **node_manager.build_nodes_overview(NODES_FILE, _all_node_accounts())})
+        return _err("未知 nodes 动作", 400)
+    except KeyError as exc:
+        return _err(str(exc), 404)
+    except (ValueError, FileNotFoundError) as exc:
+        return _err(str(exc), 400)
 
 
 @app.post("/api/history/save")
