@@ -44,9 +44,17 @@ def load_conf(conf_path=None):
     return conf
 
 
-def fetch_school_directory(transport=None):
-    """一次公共目录请求；无 token/cookie/账号配置，HTTPS 校验保持开启。"""
-    send = transport or requests.post
+def fetch_school_directory(transport=None, proxy=None):
+    """一次公共目录请求；无 token/cookie/账号配置，HTTPS 校验保持开启。
+
+    支持按传入 proxy 或环境变量 YUN_PROXY_OVERRIDE 走指定出口节点（与主请求口径一致）。
+    """
+    if transport is not None:
+        send = transport
+    else:
+        eff_proxy = (proxy or "").strip() or os.environ.get("YUN_PROXY_OVERRIDE", "").strip()
+        sess = yun_http._new_session(eff_proxy)
+        send = sess.post
     response = send(url=SCHOOL_LIST_URL, data="", headers={
         "version": "3.6.6", "platform": "android", "isApp": "app",
         "Content-Type": "application/json",
@@ -68,9 +76,9 @@ def fetch_school_directory(transport=None):
     return rows
 
 
-def getschool_Url_Id(schoolName, conf_path=None, transport=None, rng=None):
-    """按全称精确匹配；兼容旧调用参数，但查询不读取 conf_path。"""
-    matches = [row for row in fetch_school_directory(transport)
+def getschool_Url_Id(schoolName, conf_path=None, transport=None, rng=None, proxy=None):
+    """按全称精确匹配；兼容旧调用参数，查询不读取 conf_path（需要走代理时由调用方显式传 proxy）。"""
+    matches = [row for row in fetch_school_directory(transport, proxy=proxy)
                if row.get("schoolName") == schoolName.strip()]
     if not matches:
         print("未找到匹配的学校全称；请 --list 查询，勿套用其他学校地址")

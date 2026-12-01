@@ -1465,10 +1465,15 @@ async function doLogin() {
   try {
     const r = await api('/api/runs', { action: 'login', config: c,
       save_token: $('rSaveToken').checked });
+    const nodeName = (r.node && r.node.name) ? r.node.name : '';
+    const nodeNote = r.failover_from
+      ? `（${escHtml(r.failover_from)} 405 → 自动经 ${escHtml(nodeName)} 登录）`
+      : (nodeName ? `（节点：${escHtml(nodeName)}）` : '');
     $('rHint').innerHTML = r.ok
-      ? `<span class="badge b-ok">登录成功，token 已就绪${r.saved ? '，已写回配置' : ''}</span>`
-      : `<span class="badge b-bad">登录失败</span> ${r.error || ''}`;
-    log(r.ok ? '✅ 登录成功' : '❌ 登录失败：' + (r.error || ''));
+      ? `<span class="badge b-ok">登录成功，token 已就绪${r.saved ? '，已写回配置' : ''}${nodeNote}</span>`
+      : `<span class="badge b-bad">登录失败</span> ${escHtml(r.error || '')}`;
+    log(r.ok ? `✅ 登录成功${r.failover_from ? `（${r.failover_from} 405 → ${nodeName}）` : (nodeName ? `（节点：${nodeName}）` : '')}`
+             : '❌ 登录失败：' + (r.error || ''));
     await loadRunOptions();
   } catch (e) {
     $('rHint').innerHTML = `<span class="badge b-bad">登录请求失败</span> ${e.message}`;

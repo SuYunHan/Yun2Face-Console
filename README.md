@@ -338,6 +338,12 @@ systemd 服务在 `127.0.0.1:8765` 运行 Flask API 和定时调度器。Nginx �
 
 ## 更新日志
 
+- **2026-12-01**
+  - **修复登录链路绕过节点代理导致本机 IP 被封时无法登录的问题**：
+    - `tools/getUrl_Id.py` 的学校目录查询（`/api/app/lisshtcool`）改为经 `yun_http._new_session(proxy)` 发起请求，支持账号 `[Yun] proxy` 与运行期 `YUN_PROXY_OVERRIDE` 覆写，杜绝登录前置步骤泄漏本机 IP；
+    - `tools/Login.py` 将账号出口代理完整透传至学校目录查询与登录客户端；当目录接口偶发异常且 `config.ini` 已有有效学校地址时自动沿用既有配置继续登录；
+    - `web_app.py` 的 `do_login` 完善错误信息提取、返回实际出口节点并支持 HTTP 405 自动故障切换至健康节点完成登录，前端「运行控制」同步展示登录所用出口节点。
+
 - **2026-11-30**
   - **多出口节点模式与账号级分流管理（`node_manager.py` /「节点管理」页签）**：
     - **账号级独立出口代理**：在 `yun_http.py` 与 `AccountContext` 中新增 `[Yun] proxy` 支持（`direct` 强制本机直连、代理地址如 `http://127.0.0.1:8888` / `socks5://...` 走指定节点），网页端、定时调度器与命令行 `main.py` 全部统一生效，无需重启服务；

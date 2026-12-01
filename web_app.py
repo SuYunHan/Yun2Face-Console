@@ -1324,26 +1324,44 @@ def do_login(config_name: str,
                 result = tuple(json.loads(__import__("base64").b64decode(line.split(" ", 1)[1]).decode()))
             except Exception:
                 result = None
+    store = node_manager.load_nodes_store(NODES_FILE)
+    active_proxy = proxy_override if proxy_override is not None else node_manager.read_account_proxy(cfgp)
+    active_node = node_manager.match_node_for_proxy(store, active_proxy)
     if ok and result and save_token:
         persist_login_result(cfgp, result)
+    if ok and result is not None:
+        node_manager.record_node_ok(active_node["id"])
+        return {
+            "ok": True,
+            "saved": bool(save_token),
+            "node": node_manager._public_node(active_node),
+            "log": _mask_line("\n".join(out.strip().splitlines()[-12:])),
+            "error": "",
+        }
     combined_err = out + "\n" + err
-    if (not ok or result is None) and proxy_override is None and node_manager.is_http_405_error(combined_err):
-        store = node_manager.load_nodes_store(NODES_FILE)
-        primary_proxy = node_manager.read_account_proxy(cfgp)
-        primary_node = node_manager.match_node_for_proxy(store, primary_proxy)
-        node_manager.record_node_405(primary_node["id"], "登录请求触发 HTTP 405")
+    if proxy_override is None and node_manager.is_http_405_error(combined_err):
+        node_manager.record_node_405(active_node["id"], "登录请求触发 HTTP 405")
         if store.get("auto_failover_405", True):
-            for cand in node_manager.failover_candidate_nodes(NODES_FILE, primary_proxy):
+            for cand in node_manager.failover_candidate_nodes(NODES_FILE, active_proxy):
                 retry_res = do_login(cfgp, save_token=save_token, proxy_override=cand["proxy"])
                 if retry_res.get("ok"):
                     node_manager.record_node_ok(cand["id"])
-                    retry_res["node"] = cand
+                    retry_res["node"] = node_manager._public_node(cand)
                     retry_res["proxy_override"] = cand["proxy"]
-                    retry_res["failover_from"] = primary_node["name"]
+                    retry_res["failover_from"] = active_node["name"]
                     return retry_res
-    return {"ok": ok and result is not None, "saved": bool(ok and result and save_token),
-            "log": _mask_line("\n".join(out.strip().splitlines()[-12:])),
-            "error": "" if ok else (err.strip().splitlines() or ["登录失败"])[-1][:200]}
+    fail_lines = [
+        ln.strip() for ln in out.splitlines()
+        if ln.strip() and not ln.startswith(("LOGIN_DATA ", "LOGIN_OK", "LOGIN_FAIL", "TOKEN "))
+    ]
+    err_msg = (err.strip().splitlines() or fail_lines or ["登录失败"])[-1]
+    return {
+        "ok": False,
+        "saved": False,
+        "node": node_manager._public_node(active_node),
+        "log": _mask_line("\n".join(out.strip().splitlines()[-12:])),
+        "error": _mask_line(err_msg)[:200],
+    }
 
 
 def ensure_real_credentials(config_path: str) -> dict:

@@ -22,7 +22,9 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 import yun_http
+import requests
 from yun_http import (
+    BusinessException,
     DecodeException,
     HttpStatusException,
     YunClient,
@@ -83,9 +85,16 @@ class Login():
             print("学校名称为空且未输入：请用 tools/getUrl_Id.py 确认学校全称后填入 "
                   "[Yun] school_name，或确认已配置 school_host/school_id")
             return None
-        # 目录查询是非必需步骤：不可用时 getschool_Url_Id 返回 (None, None)，
-        # 这里沿用配置里已有的 school_host/school_id（原本的 `if url and scId:` 意图）
-        url, scId = getschool_Url_Id(schoolName, conf_path=path, transport=transport)
+        # 目录查询是非必需步骤：通过账号配置的出口节点/覆写代理查询，避免泄漏本机 IP；
+        # 查询失败或返回空时，沿用配置里已有的 school_host/school_id。
+        login_proxy = yun_http.profile_from_conf(conf).proxy
+        try:
+            url, scId = getschool_Url_Id(
+                schoolName, conf_path=path, transport=transport, proxy=login_proxy
+            )
+        except (HttpStatusException, DecodeException, BusinessException, requests.RequestException) as e:
+            print(f"学校目录查询失败（{e}），尝试沿用配置中的学校地址继续登录")
+            url, scId = None, None
         if url and scId:
             conf.set('Yun', 'school_host', url)
             conf.set('Yun', 'school_id', str(scId))

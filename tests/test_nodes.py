@@ -36,6 +36,7 @@ def _write_student_ini(root: Path, stu: str, proxy: str = "", token: str = "tok_
     cp["User"] = {
         "token": token,
         "device_id": f"dev-{stu}",
+        "uuid": f"dev-{stu}",
         "device_name": "TestPhone",
         "sys_edition": "14",
     }
@@ -326,3 +327,110 @@ def test_flask_api_nodes_and_ui_sanitized(tmp_path, monkeypatch):
     assert 'id="tab-nodes"' in html
     assert 'id="pane-nodes"' in html
     assert 'id="nodeAutoFailover"' in html
+
+
+def test_school_directory_and_login_use_account_node_proxy(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import json as _json
+    from tools import getUrl_Id as directory
+    from tools.Login import Login
+
+    # 1) fetch_school_directory 必须走 yun_http._new_session(proxy) 而非裸 requests.post
+    seen_proxies = []
+
+    def _fake_new_session(proxy=""):
+        seen_proxies.append(proxy)
+        sess = MagicMock()
+        sess.post.return_value = SimpleNamespace(
+            status_code=200,
+            text=_json.dumps({"code": 200, "data": [
+                {"schoolName": "测试学院", "schoolId": "195", "schoolUrl": "https://sports.example.test:8000"}
+            ]}),
+        )
+        return sess
+
+    monkeypatch.setattr(yun_http, "_new_session", _fake_new_session)
+    rows = directory.fetch_school_directory(proxy="http://198.51.100.77:18888")
+    assert len(rows) == 1
+    assert seen_proxies == ["http://198.51.100.77:18888"]
+
+    # 2) Login.main 将账号 config.ini 的 [Yun] proxy 传给 getschool_Url_Id，且目录 405 时自动沿用已配置的 school_host 继续登录
+    ini = _write_student_ini(tmp_path, "STU009", proxy="http://198.51.100.77:18888", token="")
+    cp = configparser.ConfigParser()
+    cp.read(ini, encoding="utf-8")
+    cp.set("Yun", "school_id", "195")
+    cp.set("Yun", "school_login_url", "appLogin")
+    with open(ini, "w", encoding="utf-8") as fh:
+        cp.write(fh)
+
+    dir_calls = []
+
+    def _fake_get_school(name, conf_path=None, transport=None, rng=None, proxy=None):
+        dir_calls.append(proxy)
+        raise HttpStatusException(405, "https://sports.aiyyd.com:9011/api/app/lisshtcool", "405")
+
+    monkeypatch.setattr("tools.Login.getschool_Url_Id", _fake_get_school)
+
+    client_proxies = []
+
+    class _FakeLoginClient:
+        def __init__(self, profile, base_url="", transport=None):
+            client_proxies.append(profile.proxy)
+
+        def post_json(self, router, body, absolute_url=None, fixed_envelope=False):
+            return {"code": 200, "data": {"token": "new_tok_9999"}}
+
+    monkeypatch.setattr("tools.Login.YunClient", _FakeLoginClient)
+    monkeypatch.delenv("YUN_PROXY_OVERRIDE", raising=False)
+
+    res = Login.main(str(ini))
+    assert res is not None and res[0] == "new_tok_9999"
+    assert dir_calls == ["http://198.51.100.77:18888"]
+    assert client_proxies == ["http://198.51.100.77:18888"]
+
+
+def test_do_login_auto_failover_on_405(tmp_path, monkeypatch):
+    import base64
+    import json as _json
+    import subprocess
+    from types import SimpleNamespace
+
+    nodes_file = str(tmp_path / "nodes.json")
+    monkeypatch.setattr(web_app, "NODES_FILE", nodes_file)
+    node_manager.NODE_PROBES.clear()
+    node_manager.upsert_node(nodes_file, {
+        "id": "backup_east",
+        "name": "备用节点",
+        "proxy": "http://198.51.100.66:18888",
+        "enabled": True,
+    })
+    ini = _write_student_ini(tmp_path / "cfg", "STU010", proxy="direct", token="")
+
+    seen_overrides = []
+    payload = base64.b64encode(_json.dumps(["tok_ok_8888", "dev10", "Phone", "u10", "14"]).encode()).decode()
+
+    def _fake_run(cmd, cwd=None, env=None, capture_output=True, timeout=300):
+        ov = (env or {}).get("YUN_PROXY_OVERRIDE")
+        seen_overrides.append(ov)
+        if ov is None:
+            return SimpleNamespace(
+                stdout="登录请求失败: HTTP 405 @ https://sports.example.test:8000/login/appLogin\nLOGIN_DATA -\nLOGIN_FAIL\n".encode(),
+                stderr=b"",
+            )
+        return SimpleNamespace(
+            stdout=f"LOGIN_DATA {payload}\nLOGIN_OK\nTOKEN tok_***\n".encode(),
+            stderr=b"",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    res = web_app.do_login(str(ini), save_token=True)
+    assert res["ok"] is True
+    assert res["saved"] is True
+    assert res["failover_from"] == "本机直连"
+    assert res["node"]["id"] == "backup_east"
+    assert seen_overrides == [None, "http://198.51.100.66:18888"]
+    cp = configparser.ConfigParser()
+    cp.read(ini, encoding="utf-8")
+    assert cp.get("User", "token") == "tok_ok_8888"
+    assert cp.get("Yun", "proxy") == "direct"
+
