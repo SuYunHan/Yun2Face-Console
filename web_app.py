@@ -1997,19 +1997,57 @@ def _run_is_morning(run: dict) -> bool:
     return bool(match and int(match.group(1)) < 12)
 
 
+def _run_is_qualified(run: dict) -> bool:
+    qualified_values = {"1", "Y", "YES", "TRUE", "QUALIFIED"}
+    return str(run.get("isQualified") or "").strip().upper() in qualified_values
+
+
+def _run_is_effective(run: dict, *, has_effective_field: bool) -> bool:
+    """判断单次跑步是否计入学期有效次数（服务端有 effectiveNum 字段时以 >0 为准，否则回退 isQualified）。"""
+    if has_effective_field:
+        raw = run.get("effectiveNum")
+        if raw is None or raw == "":
+            return False
+        try:
+            return float(raw) > 0
+        except (TypeError, ValueError):
+            return str(raw).strip().upper() in {"Y", "YES", "TRUE"}
+    return _run_is_qualified(run)
+
+
 def summarize_semester_runs(term: dict, runs_response: dict, today: date | None = None) -> dict:
-    """把 crsReocordInfoList 回包汇总为网页统计口径。"""
+    """把 crsReocordInfoList 回包汇总为网页统计口径（含早晚总次数与早晚有效次数）。"""
     rows = []
     for month in (runs_response.get("data") or {}).get("rank", []) or []:
         rows.extend(month.get("rankList") or [])
-    qualified_values = {"1", "Y", "YES", "TRUE", "QUALIFIED"}
-    qualified = sum(1 for run in rows
-                    if str(run.get("isQualified") or "").strip().upper() in qualified_values)
+    has_effective_field = any("effectiveNum" in run for run in rows)
+    morning = 0
+    evening = 0
+    morning_effective = 0
+    evening_effective = 0
+    qualified = 0
+    for run in rows:
+        is_m = _run_is_morning(run)
+        is_q = _run_is_qualified(run)
+        is_eff = _run_is_effective(run, has_effective_field=has_effective_field)
+        if is_q:
+            qualified += 1
+        if is_m:
+            morning += 1
+            if is_eff:
+                morning_effective += 1
+        else:
+            evening += 1
+            if is_eff:
+                evening_effective += 1
     return {
         "semester": term.get("key") or term.get("sjd") or "当前学期",
         "total": len(rows),
-        "morning": sum(1 for run in rows if _run_is_morning(run)),
-        "evening": sum(1 for run in rows if not _run_is_morning(run)),
+        "morning": morning,
+        "evening": evening,
+        "morning_effective": morning_effective,
+        "evening_effective": evening_effective,
+        "effective": morning_effective + evening_effective,
         "qualified": qualified,
         "unqualified": len(rows) - qualified,
     }

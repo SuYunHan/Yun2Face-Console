@@ -1034,7 +1034,7 @@ button.rungroup-toggle:active {
 /* 学期统计 KPI 卡片 */
 .stats-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 14px;
   margin: 14px 0;
 }
@@ -1538,6 +1538,7 @@ img.zoom {
         <h4 id="statsSemester">当前学期</h4>
         <div id="statsMessage" class="hint">选择学号后点击“刷新统计”。</div>
         <div id="statsGrid" class="stats-grid"></div>
+        <div id="statsFootnote" class="hint" style="margin-top:4px"></div>
       </div>
     </section>
 
@@ -2089,6 +2090,6 @@ img.zoom {
 </dialog>
 
 <script src="api-config.js?v=20261130"></script>
-<script src="app.js?v=20261201-login-node"></script>
+<script src="app.js?v=20261202-stats-eff"></script>
 </body>
 </html>

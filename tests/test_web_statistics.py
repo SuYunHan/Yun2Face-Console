@@ -27,8 +27,44 @@ def test_summarize_semester_runs_counts_morning_evening_qualified_and_total():
         "total": 3,
         "morning": 1,
         "evening": 2,
+        "morning_effective": 1,
+        "evening_effective": 1,
+        "effective": 2,
         "qualified": 2,
         "unqualified": 1,
+    }
+
+
+def test_summarize_semester_runs_prefers_effective_num_for_morning_and_evening():
+    """服务端返回 effectiveNum 字段时，早/晚有效次数严格按 effectiveNum > 0 口径统计。"""
+    runs = {
+        "data": {
+            "rank": [{
+                "rankList": [
+                    {"recordEndTime": "2026-12-01 07:15:00", "isQualified": "1", "effectiveNum": 1},
+                    {"recordEndTime": "2026-12-01 07:45:00", "isQualified": "2", "effectiveNum": 0},
+                    {"recordEndTime": "2026-12-01 19:20:00", "isQualified": "1", "effectiveNum": None},
+                    {"recordEndTime": "2026-12-02 19:30:00", "isQualified": "1", "effectiveNum": 1},
+                    {"recordEndTime": "2026-12-02 20:10:00", "isQualified": "2", "effectiveNum": None},
+                ]
+            }]
+        }
+    }
+    result = summarize_semester_runs(
+        {"key": "2026-2027 学年 第一学期"},
+        runs,
+        today=date(2026, 12, 2),
+    )
+    assert result == {
+        "semester": "2026-2027 学年 第一学期",
+        "total": 5,
+        "morning": 2,
+        "evening": 3,
+        "morning_effective": 1,
+        "evening_effective": 1,
+        "effective": 2,
+        "qualified": 3,
+        "unqualified": 2,
     }
 
 

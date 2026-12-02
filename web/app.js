@@ -275,26 +275,36 @@ async function loadImages() {
 async function loadStatistics() {
   const message = $('statsMessage');
   const grid = $('statsGrid');
+  const foot = $('statsFootnote');
   if (!S.student) {
     $('statsStudent').textContent = '请选择学号';
     message.textContent = '选择学号后点击“刷新统计”。';
     grid.innerHTML = '';
+    if (foot) foot.textContent = '';
     return;
   }
   $('statsStudent').textContent = S.student;
   message.textContent = '正在读取当前学期记录…';
   grid.innerHTML = '';
+  if (foot) foot.textContent = '';
   try {
     const d = await api('/api/statistics?student=' + encodeURIComponent(S.student));
     $('statsSemester').textContent = d.semester || '当前学期';
     message.textContent = `数据来源：${S.student} · 服务端历史记录`;
+    const effective = d.effective ?? ((d.morning_effective ?? 0) + (d.evening_effective ?? 0));
     grid.innerHTML = [
       ['本学期共跑', d.total],
-      ['早晨跑步', d.morning],
-      ['晚上跑步', d.evening],
+      ['有效总次数', effective],
       ['合格次数', d.qualified],
       ['不合格次数', d.unqualified],
+      ['早晨跑步', d.morning],
+      ['早晨有效次数', d.morning_effective ?? 0],
+      ['晚上跑步', d.evening],
+      ['晚上有效次数', d.evening_effective ?? 0],
     ].map(([label, value]) => `<div class="stat-card"><b>${label}</b><strong>${value}</strong></div>`).join('');
+    if (foot) {
+      foot.textContent = '说明：有效次数按服务端计入有效标记（effectiveNum=1）统计，与 App 首页有效进度一致；同日超次等记录可能显示合格但不计入有效次数。';
+    }
   } catch (e) {
     message.textContent = e.message;
     grid.innerHTML = '<div class="badge b-bad">统计读取失败</div>';
