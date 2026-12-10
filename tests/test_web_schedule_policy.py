@@ -82,6 +82,74 @@ def test_within_grace_still_runs(schedule_store, monkeypatch):
     assert item.get("skipped_count") is None
 
 
+def test_failed_schedule_retries_within_original_grace_only(schedule_store, monkeypatch):
+    due = datetime(2026, 12, 11, 7, 30, tzinfo=web_app.SCHEDULE_TZ).timestamp()
+    item = _create(time_of_day="07:30", days_of_week=[5])
+    item["next_run"] = due
+    attempts = []
+
+    def fail(options):
+        attempts.append(options)
+        raise OSError("fixture: launch failed")
+
+    monkeypatch.setattr(web_app, "start_run", fail)
+    assert web_app._schedule_step(now=due) == 1
+    assert item["next_run"] == due
+    assert item["retry_at"] == due + 300
+    web_app.SCHEDULES.clear()
+    web_app._load_schedules()
+    item = next(iter(web_app.SCHEDULES.values()))
+    assert web_app._schedule_step(now=due + 299) == 0
+    for offset in (300, 600, 900):
+        assert web_app._schedule_step(now=due + offset) == 1
+    assert len(attempts) == 4
+    assert item["next_run"] == due + 7 * 86400
+    assert "retry_at" not in item
+    assert web_app._schedule_step(now=due + 1200) == 0
+
+
+@pytest.mark.parametrize(("schedule", "hour", "minute"), [("23:55", 23, 55), ("07:00-07:35", 7, 34)])
+def test_failed_schedule_retry_does_not_cross_its_day_or_window(schedule_store, monkeypatch, schedule, hour, minute):
+    item = _create(time_of_day=schedule, days_of_week=[5])
+    due = datetime(2026, 12, 11, hour, minute, tzinfo=web_app.SCHEDULE_TZ).timestamp()
+    item["next_run"] = due
+    attempts = []
+
+    def fail_once(options):
+        attempts.append(options)
+        if len(attempts) == 1:
+            raise OSError("fixture: launch failed")
+        return {"id": "unexpected"}
+
+    monkeypatch.setattr(web_app, "start_run", fail_once)
+    assert web_app._schedule_step(now=due) == 1
+    assert "retry_at" not in item
+    assert datetime.fromtimestamp(item["next_run"], web_app.SCHEDULE_TZ).isoweekday() == 5
+    assert web_app._schedule_step(now=due + 300) == 0
+    assert len(attempts) == 1
+
+
+def test_overnight_retry_belongs_to_window_start_weekday(schedule_store, monkeypatch):
+    item = _create(time_of_day="23:00-01:00", days_of_week=[5])
+    due = datetime(2026, 12, 12, 0, 40, tzinfo=web_app.SCHEDULE_TZ).timestamp()
+    item["next_run"] = due
+    assert web_app._schedule_next_run_matches(item)
+    attempts = []
+
+    def start(options):
+        attempts.append(options)
+        if len(attempts) == 1:
+            raise OSError("fixture: launch failed")
+        return {"id": "fixture-retry"}
+
+    monkeypatch.setattr(web_app, "start_run", start)
+    assert web_app._schedule_step(now=due) == 1
+    assert item["retry_at"] == due + 300
+    assert web_app._schedule_step(now=due + 300) == 1
+    assert item["last_run"] == "fixture-retry"
+    assert "retry_at" not in item
+
+
 def test_disabled_schedule_is_ignored(schedule_store, monkeypatch):
     item = _create()
     item["enabled"] = False

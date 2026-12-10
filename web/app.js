@@ -202,6 +202,10 @@ function filterStudents(keyword) {
 }
 
 async function selectStudent(name, refreshTab = true) {
+  if (name !== S.student) {
+    resetControlConfig();
+    resetStatistics(name);
+  }
   S.student = name;
   $('title').textContent = name;
   $('accountLabel').textContent = name;
@@ -272,25 +276,32 @@ async function loadImages() {
   log(`已加载 ${S.student}：${S.images.length} 张`);
 }
 
+let statisticsRevision = 0;
+
+function resetStatistics(student) {
+  statisticsRevision++;
+  $('statsStudent').textContent = student || '请选择学号';
+  $('statsSemester').textContent = '—';
+  $('statsMessage').textContent = student ? '正在读取当前学期记录…' : '选择学号后点击“刷新统计”。';
+  $('statsGrid').replaceChildren();
+  const foot = $('statsFootnote');
+  if (foot) foot.textContent = '';
+}
+
 async function loadStatistics() {
+  const student = S.student;
+  resetStatistics(student);
+  if (!student) return;
+  const revision = statisticsRevision;
+  const isCurrent = () => revision === statisticsRevision && student === S.student;
   const message = $('statsMessage');
   const grid = $('statsGrid');
   const foot = $('statsFootnote');
-  if (!S.student) {
-    $('statsStudent').textContent = '请选择学号';
-    message.textContent = '选择学号后点击“刷新统计”。';
-    grid.innerHTML = '';
-    if (foot) foot.textContent = '';
-    return;
-  }
-  $('statsStudent').textContent = S.student;
-  message.textContent = '正在读取当前学期记录…';
-  grid.innerHTML = '';
-  if (foot) foot.textContent = '';
   try {
-    const d = await api('/api/statistics?student=' + encodeURIComponent(S.student));
+    const d = await api('/api/statistics?student=' + encodeURIComponent(student));
+    if (!isCurrent()) return;
     $('statsSemester').textContent = d.semester || '当前学期';
-    message.textContent = `数据来源：${S.student} · 服务端历史记录`;
+    message.textContent = `数据来源：${student} · 服务端历史记录`;
     const effective = d.effective ?? ((d.morning_effective ?? 0) + (d.evening_effective ?? 0));
     grid.innerHTML = [
       ['本学期共跑', d.total],
@@ -306,6 +317,7 @@ async function loadStatistics() {
       foot.textContent = '说明：有效次数按服务端计入有效标记（effectiveNum=1）统计，与 App 首页有效进度一致；同日超次等记录可能显示合格但不计入有效次数。';
     }
   } catch (e) {
+    if (!isCurrent()) return;
     message.textContent = e.message;
     grid.innerHTML = '<div class="badge b-bad">统计读取失败</div>';
   }
@@ -491,6 +503,8 @@ async function deleteStudent() {
   if (!confirm(`删除整个目录 ${S.student}（照片与标注全部删除）？不可撤销。`)) return;
   await api('/api/students', { action: 'delete', student: S.student });
   log('🗑 已删除目录 ' + S.student);
+  resetControlConfig();
+  resetStatistics(null);
   S.student = null;
   $('title').textContent = '请选择学号';
   $('rows').innerHTML = '';
@@ -960,6 +974,7 @@ function renderScheduleList() {
     const o = s.options || {};
     const stu = o.student || S.student;
     const next = s.next_run ? fmtTsIn(s.next_run, off) : '—';
+    const retry = s.enabled && s.retry_at ? ` · 重试 ${fmtTsIn(s.retry_at, off)}` : '';
     const last = s.last_run ? `${s.last_run}（${fmtTsIn(s.last_started, off)}）` : '—';
     // 服务停机/任务停用期间错过的运行会被跳过并顺延，这里明确显示，避免误以为没跑。
     const skipped = s.skipped_count ? ` · <span style="color:#ffb020">已跳过 ${s.skipped_count} 次过期运行${s.last_skipped ? '（最近 ' + fmtTsIn(s.last_skipped, off) + '）' : ''}</span>` : '';
@@ -975,7 +990,7 @@ function renderScheduleList() {
     return `<div class="runitem ${s.id === SCH.editing ? 'active' : ''}">
       <span class="st ${s.enabled ? 'st-running' : 'st-stopped'}">${s.enabled ? '启用' : '停用'}</span>
       <div class="run-description"><div><b>${stu}</b>${label}</div>
-        <div class="meta">${dayLabel} ${timeLabel} · 下次 ${next} · 上次 ${last}${skipped}</div>
+        <div class="meta">${dayLabel} ${timeLabel} · 下次 ${next}${retry} · 上次 ${last}${skipped}</div>
         <div class="meta">${o.mode === 'dry' ? '离线演练' : '真实运行'} · ${o.task_folder || '?'}/${grpLabel}${lastPick}${o.face_photo ? ' · 人脸 ' + o.face_photo : ''}</div>
         ${s.last_error ? `<div class="detail" style="color:#ff8a8a">${s.last_error}</div>` : ''}</div>
       <div class="run-actions">
@@ -1018,12 +1033,8 @@ async function applyScheduleForm(item) {
     $('schFolder').value = o.task_folder;
     await fillScheduleTasks();
   }
-  const targetGroup = o.task_group || (o.task_file === 'female' || o.task_file === 'tasklist_8.json' ? 'female' : 'male');
-  if ([...$('schTask').options].some(x => x.value === targetGroup)) {
-    $('schTask').value = targetGroup;
-  } else if ([...$('schTask').options].some(x => x.value === o.task_file)) {
-    $('schTask').value = o.task_file;
-  }
+  const targetGroup = o.task_group || o.task_file;
+  $('schTask').value = ['male', 'female'].includes(targetGroup) ? targetGroup : '';
   const ph = SCH.photos.findIndex(x => x.name === o.face_photo);
   $('schPhoto').value = ph >= 0 ? String(ph) : '';
   if (o.face_photo && ph < 0) {
@@ -1065,6 +1076,7 @@ async function fillScheduleTasks() {
   const p = scheduleProject(), folder = $('schFolder').value;
   if (!p || !folder) { $('schTask').innerHTML = ''; return; }
   $('schTask').innerHTML = `
+    <option value="" disabled selected>请选择已手动分组的任务表组别</option>
     <option value="male">男组（>1.6km · 步频60~280 · 配速3~13 · 随机化）</option>
     <option value="female">女组（1.2~1.6km · 步频60~280 · 配速3~13 · 随机化）</option>
   `;
@@ -1080,12 +1092,13 @@ async function saveSchedule() {
   if (!S.student) { alert('请先选择学号'); return; }
   const p = scheduleProject();
   if (!p) { alert(`学号 ${S.student} 没有账号项目（缺 config.ini），无法创建定时任务`); return; }
-  if (!$('schFolder').value || !$('schTask').value) {
+  if (!$('schFolder').value) {
     alert('该学号没有可用任务表：请先在「跑步任务」页导入/选择任务表');
     return;
   }
+  const selectedGroup = $('schTask').value;
+  if (!selectedGroup) { alert('请选择任务表组别'); return; }
   const photo = $('schPhoto').value === '' ? null : SCH.photos[Number($('schPhoto').value)];
-  const selectedGroup = $('schTask').value || 'male';
   const options = { mode: $('schMode').value, project: p.path, student: p.student || S.student,
     config: p.config, task_folder: $('schFolder').value, task_file: selectedGroup, task_group: selectedGroup,
     face_student: photo ? S.student : null, face_photo: photo ? photo.name : null,
@@ -2282,7 +2295,9 @@ function routeSchemeChanged() {
   }
   $('routeHint').textContent = deform
     ? '方案 2 会基于底图生成新的几何轨迹，随机种子相同即可复现。'
-    : '方案 1 直接预览所选任务表，执行时会锁定同一张表。';
+    : $('routeTask').value
+      ? '方案 1 直接预览所选任务表，执行时会锁定同一张表。'
+      : '当前没有任务表，请先添加自己的数据。';
 }
 
 async function previewRoute() {
@@ -2352,15 +2367,37 @@ function drawRoute(ref, send) {
   ctx.fillStyle = '#4c8dff'; ctx.fillText('当前路线', 100, 24);
 }
 
+const CONTROL_CONFIG = { revision: 0, student: null, saving: false };
+
+function resetControlConfig() {
+  CONTROL_CONFIG.revision++;
+  CONTROL_CONFIG.student = null;
+  CONTROL_CONFIG.saving = false;
+  $('configSave').disabled = true;
+  $('configForm').replaceChildren();
+  $('configStatus').textContent = '';
+}
+
+function isCurrentControlConfig(student, revision) {
+  return student === (S.student || '') && revision === CONTROL_CONFIG.revision;
+}
+
 async function loadControlConfig() {
+  if (CONTROL_CONFIG.saving) return;
+  resetControlConfig();
+  const student = S.student || '';
+  const revision = CONTROL_CONFIG.revision;
+  $('configStatus').textContent = '正在读取配置…';
   try {
-    const query = S.student ? `?student=${encodeURIComponent(S.student)}` : '';
+    const query = student ? `?student=${encodeURIComponent(student)}` : '';
     const j = await api('/api/control-config' + query);
-    const host = $('configForm'); host.innerHTML = '';
+    if (!isCurrentControlConfig(student, revision)) return;
+    const host = $('configForm');
     for (const [sec, kv] of Object.entries(j.config || {})) {
       const box = document.createElement('div'); box.className = 'cfg-section';
-      box.innerHTML = `<h3>[${sec}]</h3><div class="cfg-grid"></div>`;
-      const grid = box.querySelector('.cfg-grid');
+      const title = document.createElement('h3'); title.textContent = `[${sec}]`;
+      const grid = document.createElement('div'); grid.className = 'cfg-grid';
+      box.append(title, grid);
       for (const [key, val] of Object.entries(kv)) {
         if (key.toLowerCase() === 'map_key') continue; // 将项目配置中每个学号的map_key栏移除，但不移除配置文件中的map_key
         const label = document.createElement('label'); label.textContent = key;
@@ -2371,22 +2408,39 @@ async function loadControlConfig() {
       }
       host.appendChild(box);
     }
-    $('configStatus').textContent = `已读取 ${j.student || '主项目'} · ${new Date().toLocaleTimeString()}`;
-  } catch (e) { $('configStatus').textContent = '读取失败：' + e.message; }
+    CONTROL_CONFIG.student = student;
+    $('configSave').disabled = false;
+    $('configStatus').textContent = `已读取 ${student || '主项目'} · ${new Date().toLocaleTimeString()}`;
+  } catch (e) {
+    if (isCurrentControlConfig(student, revision)) $('configStatus').textContent = '读取失败：' + e.message;
+  }
 }
 
 async function saveControlConfig() {
-  const config = {};
+  const { student, revision, saving } = CONTROL_CONFIG;
+  if (student === null || saving || !isCurrentControlConfig(student, revision)) return;
+  const config = Object.create(null);
   document.querySelectorAll('#configForm input').forEach(input => {
     const sec = input.dataset.sec, key = input.dataset.key;
-    config[sec] = config[sec] || {};
+    config[sec] = config[sec] || Object.create(null);
     config[sec][key] = input.dataset.keep && input.value === '' ? '__KEEP__' : input.value;
   });
+  CONTROL_CONFIG.saving = true;
+  $('configSave').disabled = true;
   try {
-    const j = await api('/api/control-config', { student: S.student || '', config });
-    $('configStatus').textContent = `保存成功 ${j.student || '主项目'} · ${new Date().toLocaleTimeString()}`;
-    log(`已保存 ${j.student || '主项目'} 的 config.ini`);
-  } catch (e) { $('configStatus').textContent = '保存失败：' + e.message; }
+    await api('/api/control-config', { student, config });
+    log(`已保存 ${student || '主项目'} 的 config.ini`);
+    if (isCurrentControlConfig(student, revision)) {
+      $('configStatus').textContent = `保存成功 ${student || '主项目'} · ${new Date().toLocaleTimeString()}`;
+    }
+  } catch (e) {
+    if (isCurrentControlConfig(student, revision)) $('configStatus').textContent = '保存失败：' + e.message;
+  } finally {
+    if (isCurrentControlConfig(student, revision)) {
+      CONTROL_CONFIG.saving = false;
+      $('configSave').disabled = false;
+    }
+  }
 }
 
 function escHtml(s) {

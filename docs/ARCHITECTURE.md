@@ -15,7 +15,7 @@ tools/drift.py     轨迹漂移；tools/pace_changer.py 配速工具；tools/pro
 tools/getUrl_Id.py 学校地址/id 探测；history.py 历史记录拉取（显式注入客户端）
 tools/EasyAutoRunServer/  旧定时批量启动壳（run.sh 仍走 main.py）
 tests/             99 项离线测试（无任何真实网络）
-config.ini         设备/密钥/跑步参数；tasks_*/tasklist_*.json 任务表（抓包模板）
+config.ini         设备/密钥/跑步参数；tasks_*/ 由用户在本地添加 JSON 任务表，不随仓库分发
 dry_run_home.json  --dry-run 的 getHomeRunInfo 假响应
 web_app.py         Flask JSON API，复用现有业务函数并运行定时调度器
 web/               独立静态前端，使用查询参数路由并通过 fetch 访问 API

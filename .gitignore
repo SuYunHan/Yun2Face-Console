@@ -229,6 +229,8 @@ web_data/
 out/
 lib.windows/
 work_dir/
+# 本地导入的任务表不入库（适用于所有目录）
+tasklist*
 pytest-cache-files-*/
 t.py
 cfg_my.ini

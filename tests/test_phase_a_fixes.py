@@ -181,7 +181,7 @@ def test_login_header_identity_continuity(tmp_path, monkeypatch):
         recorded.append(dict(headers))
         return fake(url, data, headers, timeout)
 
-    def fake_school(schoolName, conf_path=None, transport=None, rng=None):
+    def fake_school(schoolName, conf_path=None, transport=None, rng=None, proxy=None):
         return cfg.get("Yun", "school_host"), cfg.get("Yun", "school_id")
     monkeypatch.setattr(L, "getschool_Url_Id", fake_school)
     out = io.StringIO()

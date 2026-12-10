@@ -8,6 +8,7 @@ import configparser
 import glob
 import hashlib
 import io
+import ipaddress
 import itertools
 import json
 import mimetypes
@@ -74,6 +75,7 @@ CFG = {
 RUN_DATA_DIR = os.path.join(HERE, "web_data", "runs")
 SCHEDULES_FILE = os.path.join(RUN_DATA_DIR, "schedules.json")
 NODES_FILE = os.path.join(HERE, "web_data", "nodes.json")
+ACCOUNT_CONFIG_TEMPLATE = os.path.join(HERE, "deploy", "account-config.example.ini")
 _RUN_MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
 _RUN_DAY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.json$")
 HISTORY_DIR = os.path.join(HERE, "students_history")
@@ -721,6 +723,7 @@ _SCHEDULE_SEQ = itertools.count(1)
 # 定时任务错过计划时间后的宽限：只有晚到 15 分钟内才补跑；更晚（服务停机/任务停用
 # 期间错过的）直接跳过并顺延到下一次，避免凌晨/重启后把过期真实任务全补跑一遍。
 SCHEDULE_GRACE_SEC = 15 * 60
+SCHEDULE_RETRY_SEC = 5 * 60
 # 同一轮有多个任务到点时，相邻启动之间留几秒，降低并发登录/建记录的冲击。
 SCHEDULE_STAGGER_SEC = 3.0
 # 定时任务固定按“北京时间（UTC+8）”解释，**不跟随服务器本地时区**。
@@ -757,14 +760,14 @@ def schedule_timezone_info() -> Dict[str, Any]:
     }
 
 
-def _persist_schedules() -> None:
+def _persist_schedules(snapshot: Optional[Dict[str, Any]] = None) -> None:
     """在统一调度锁内安全落盘；同目录替换保证读者看不到半写文件。"""
     with SCHEDULE_LOCK:
         os.makedirs(RUN_DATA_DIR, exist_ok=True)
         tmp = SCHEDULES_FILE + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(SCHEDULES, fh, ensure_ascii=False, indent=2)
+                json.dump(SCHEDULES if snapshot is None else snapshot, fh, ensure_ascii=False, indent=2)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, SCHEDULES_FILE)
@@ -797,6 +800,7 @@ def _load_schedules() -> None:
                 # 纠正“按服务器本地时区算出来”的旧 next_run。
                 if not _schedule_next_run_matches(item):
                     item["next_run"] = _next_daily(item.get("time_of_day", "07:30"), now, days_of_week=item.get("days_of_week"))
+                    item.pop("retry_at", None)
                     changed = True
             nums = [int(str(k).lstrip("s")) for k in SCHEDULES
                     if str(k).lstrip("s").isdigit()]
@@ -937,9 +941,10 @@ def update_schedule(body: Dict[str, Any]) -> Dict[str, Any]:
     """
     with SCHEDULE_LOCK:
         sid = str(body.get("id") or "")
-        item = SCHEDULES.get(sid)
-        if item is None:
+        original = SCHEDULES.get(sid)
+        if original is None:
             raise KeyError(sid)
+        item = dict(original)
         now = time.time()
         if "name" in body:
             name = str(body.get("name") or "").strip()[:80]
@@ -953,33 +958,33 @@ def update_schedule(body: Dict[str, Any]) -> Dict[str, Any]:
             item["days_of_week"] = _normalize_days_of_week(body.get("days_of_week"))
 
         if tod_changed or dow_changed:
-            item["next_run"] = _next_daily(
-                item.get("time_of_day", "07:00-08:00"), now, days_of_week=item.get("days_of_week")
-            )
+            _refresh_next_run(item, now)
         else:
             current = float(item.get("next_run", 0) or 0)
             if current <= 0 or now - current > SCHEDULE_GRACE_SEC:
-                item["next_run"] = _next_daily(
-                    item.get("time_of_day", "07:00-08:00"), now, days_of_week=item.get("days_of_week")
-                )
+                _refresh_next_run(item, now)
         if "enabled" in body:
             item["enabled"] = bool(body.get("enabled"))
+            if item["enabled"] and not original.get("enabled", True):
+                _refresh_next_run(item, now)
         if "options" in body:
             merged = dict(item.get("options") or {})
             merged.update(_clean_schedule_options(body.get("options")))
             item["options"] = merged
         item["last_error"] = ""
         item["updated"] = now
-        _persist_schedules()
+        _persist_schedules({**SCHEDULES, sid: item})
+        SCHEDULES[sid] = item
         return item
 
 
-def _refresh_next_run(item: Dict[str, Any], now: float | None = None) -> None:
+def _refresh_next_run(item: Dict[str, Any], now: float | None = None, *, advance: bool = False) -> None:
     """把 next_run 重排到下一个未来时间点（启用/修改时间时用，绝不补跑）。"""
     now = time.time() if now is None else now
     item["next_run"] = _next_daily(
-        item.get("time_of_day", "07:00-08:00"), now, days_of_week=item.get("days_of_week")
+        item.get("time_of_day", "07:00-08:00"), now, days_of_week=item.get("days_of_week"), advance=advance
     )
+    item.pop("retry_at", None)
 
 
 def set_schedule_enabled(sid: str, enabled: bool) -> Dict[str, Any]:
@@ -1026,17 +1031,20 @@ def _schedule_step(now: float | None = None, *, stagger: float = 0.0) -> int:
 
     - 晚到不超过 SCHEDULE_GRACE_SEC：照常执行；
     - 晚到超过宽限：判定为错过，跳过本次并把 next_run 顺延到下一个未来时间；
+    - 启动失败：仅在原计划的宽限和允许时段内重试，不移动原计划时间；
     - 同一轮多个任务：相邻启动之间 sleep(stagger) 秒，错峰启动。
     """
+    clock = time.time if now is None else lambda: now
     with SCHEDULE_LOCK:
-        now = time.time() if now is None else now
         changed = 0
         fired = 0
         for item in list(SCHEDULES.values()):
             if not item.get("enabled", True):
                 continue
             next_run = float(item.get("next_run", 0) or 0)
-            if next_run > now:
+            retry_at = float(item.get("retry_at", 0) or 0)
+            when = clock()
+            if max(next_run, retry_at) > when:
                 continue
             # 检查上一次运行是否仍在进行中（防止并发重复执行同一任务）
             last_run_id = item.get("last_run")
@@ -1044,36 +1052,36 @@ def _schedule_step(now: float | None = None, *, stagger: float = 0.0) -> int:
                 last_proc = RUNS[last_run_id].get("proc")
                 if last_proc and last_proc.poll() is None:
                     continue
-            if now - next_run > SCHEDULE_GRACE_SEC:
-                item["next_run"] = _next_daily(
-                    item.get("time_of_day", "07:00-08:00"), now,
-                    days_of_week=item.get("days_of_week"),
-                    advance=True
-                )
-                item["last_skipped"] = now
+            deadline = (_schedule_retry_deadline(item, next_run) if retry_at
+                        else next_run + SCHEDULE_GRACE_SEC)
+            if when <= deadline and fired and stagger > 0:
+                time.sleep(stagger)
+                when = clock()
+            if when > deadline:
+                _refresh_next_run(item, when, advance=True)
+                item["last_skipped"] = when
                 item["skipped_count"] = int(item.get("skipped_count", 0) or 0) + 1
                 changed += 1
                 continue
             try:
-                if fired and stagger > 0:
-                    time.sleep(stagger)
                 run_opts = _schedule_run_options(item.get("options") or {})
                 result = start_run(run_opts)
                 item["last_run"] = result.get("id")
-                item["last_started"] = now
-                item["last_fired"] = now
+                item["last_started"] = when
+                item["last_fired"] = when
                 if result.get("task_file") or run_opts.get("task_file"):
                     item["last_task_file"] = result.get("task_file") or run_opts.get("task_file")
-                item["next_run"] = _next_daily(
-                    item.get("time_of_day", "07:00-08:00"), now,
-                    days_of_week=item.get("days_of_week"),
-                    advance=True
-                )
+                _refresh_next_run(item, clock(), advance=True)
                 item["last_error"] = ""
                 fired += 1
             except Exception as exc:  # noqa: BLE001
                 item["last_error"] = str(exc)[:300]
-                item["next_run"] = now + 300
+                failed_at = clock()
+                retry_at = failed_at + SCHEDULE_RETRY_SEC
+                if retry_at <= _schedule_retry_deadline(item, next_run):
+                    item["retry_at"] = retry_at
+                else:
+                    _refresh_next_run(item, failed_at, advance=True)
             changed += 1
         if changed:
             _persist_schedules()
@@ -1119,6 +1127,15 @@ def _parse_time_of_day(value, default=(7, 30)) -> tuple:
     return default
 
 
+def _schedule_window_for_day(day: datetime, hours: tuple) -> tuple[datetime, datetime]:
+    sh, sm, eh, em = hours
+    start = day.replace(hour=sh, minute=sm, second=0, microsecond=0)
+    end = day.replace(hour=eh, minute=em, second=0, microsecond=0)
+    if end < start:
+        end += timedelta(days=1)
+    return start, end
+
+
 def _next_daily(value: str, now: float | None = None, days_of_week: Any = None,
                 rng=None, advance: bool = False) -> float:
     """计算下一个 **定时时区（默认北京时间 UTC+8）** 的运行时间点。
@@ -1135,12 +1152,7 @@ def _next_daily(value: str, now: float | None = None, days_of_week: Any = None,
     chooser = rng if rng is not None else random
 
     def _window_for_date(base_date: datetime) -> tuple[datetime, datetime]:
-        w_start = base_date.replace(hour=sh, minute=sm, second=0, microsecond=0)
-        if eh > sh or (eh == sh and em >= sm):
-            w_end = base_date.replace(hour=eh, minute=em, second=0, microsecond=0)
-        else:
-            w_end = (base_date + timedelta(days=1)).replace(hour=eh, minute=em, second=0, microsecond=0)
-        return w_start, w_end
+        return _schedule_window_for_day(base_date, (sh, sm, eh, em))
 
     def _random_point(w_start: datetime, w_end: datetime, min_start: datetime | None = None) -> datetime:
         if (sh, sm) == (eh, em):
@@ -1185,27 +1197,39 @@ def _next_daily(value: str, now: float | None = None, days_of_week: Any = None,
     return _random_point(d_start, d_end).timestamp()
 
 
+def _schedule_occurrence(item: Dict[str, Any], planned: float) -> Optional[tuple[datetime, datetime]]:
+    """找出该计划点所属的时段；跨午夜时按窗口起始日判断星期。"""
+    local = datetime.fromtimestamp(planned, SCHEDULE_TZ)
+    allowed_days = set(_normalize_days_of_week(item.get("days_of_week")))
+    hours = _parse_time_range(item.get("time_of_day", "07:30"))
+    for day in (local, local - timedelta(days=1)):
+        start, end = _schedule_window_for_day(day, hours)
+        if start.isoweekday() not in allowed_days:
+            continue
+        moment = local.replace(second=0, microsecond=0) if start == end else local
+        if start <= moment <= end:
+            return start, end
+    return None
+
+
+def _schedule_retry_deadline(item: Dict[str, Any], planned: float) -> float:
+    occurrence = _schedule_occurrence(item, planned)
+    if occurrence is None:
+        return planned
+    start, end = occurrence
+    if start == end:
+        # 单点时间允许在当天宽限内重试；不顺延到未获授权的日期。
+        end = start.replace(hour=23, minute=59, second=59, microsecond=999999)
+    return min(planned + SCHEDULE_GRACE_SEC, end.timestamp())
+
+
 def _schedule_next_run_matches(item: Dict[str, Any]) -> bool:
     """next_run 落在定时时区后，是否符合设定星期与时间。"""
     try:
         next_run = float(item.get("next_run") or 0)
     except (TypeError, ValueError):
         return False
-    if next_run <= 0:
-        return False
-    local = datetime.fromtimestamp(next_run, SCHEDULE_TZ)
-    allowed_days = set(_normalize_days_of_week(item.get("days_of_week")))
-    if local.isoweekday() not in allowed_days:
-        return False
-    sh, sm, eh, em = _parse_time_range(item.get("time_of_day", "07:30"))
-    if (sh, sm) == (eh, em):
-        return (local.hour, local.minute) == (sh, sm)
-    local_mins = local.hour * 60 + local.minute
-    start_mins = sh * 60 + sm
-    end_mins = eh * 60 + em
-    if start_mins <= end_mins:
-        return start_mins <= local_mins <= end_mins
-    return local_mins >= start_mins or local_mins <= end_mins
+    return next_run > 0 and _schedule_occurrence(item, next_run) is not None
 
 
 # ---------------------------------------------------------------- 登录（真实运行的前置）
@@ -2574,12 +2598,15 @@ def api_post_students():
         config_path = os.path.join(account_dir, "config.ini")
         if os.path.isfile(config_path):
             return _err(f"学号已存在: {d}")
-        template = os.path.join(CFG["project"], "config.ini")
-        if not os.path.isfile(template):
-            return _err(f"主项目缺少 config.ini 模板: {template}")
-        import shutil
+        with open(ACCOUNT_CONFIG_TEMPLATE, encoding="utf-8") as template:
+            defaults = template.read()
         os.makedirs(account_dir, exist_ok=True)
-        shutil.copy2(template, config_path)
+        try:
+            with open(config_path, "x", encoding="utf-8",
+                      opener=lambda path, flags: os.open(path, flags, 0o600)) as config_file:
+                config_file.write(defaults)
+        except FileExistsError:
+            return _err(f"学号已存在: {d}")
         for root in (CFG["photos"], CFG["annos"]):
             os.makedirs(os.path.join(root, d), exist_ok=True)
         return jsonify({"ok": True, "student": d, "config": config_path})
@@ -2895,10 +2922,8 @@ def api_get_media(kind, student, name):
 
 
 def main(argv=None) -> int:
-    from waitress import create_server
-
     ap = argparse.ArgumentParser(description="Yun2Face JSON API 与定时调度器")
-    ap.add_argument("--host", default="127.0.0.1", help="监听地址；云服务器可用 0.0.0.0")
+    ap.add_argument("--host", default="127.0.0.1", help="仅允许回环地址；远程访问请使用 HTTPS 鉴权反向代理")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--config-root", default=CFG["config_root"], help="学号配置目录，默认项目根/students_cofig")
     ap.add_argument("--photos", default=CFG["photos"], help="照片根目录")
@@ -2918,6 +2943,16 @@ def main(argv=None) -> int:
                     help="允许跨源访问 API 的前端来源，如 http://localhost:9000，可重复指定")
     ap.add_argument("--no-browser", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
+    host = "127.0.0.1" if args.host.lower() == "localhost" else args.host
+    try:
+        is_loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        is_loopback = False
+    if not is_loopback:
+        ap.error("--host 仅允许回环地址（如 127.0.0.1 或 ::1）；远程访问请配置鉴权反向代理")
+    args.host = host
+
+    from waitress import create_server
 
     if args.frontend_origin is not None:
         app.config["FRONTEND_ORIGINS"] = tuple(args.frontend_origin)

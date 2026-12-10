@@ -1,14 +1,10 @@
 # -*- coding: utf-8 -*-
 """测试 web_shared 模块与 web_app.py 的路线与配置功能。"""
-import os
-import pytest
+from functools import partial
 from pathlib import Path
 
 import web_shared
 import web_app
-
-ROOT = Path(__file__).parents[1]
-
 
 def test_web_shared_exports():
     """验证 web_shared 导出完整性。"""
@@ -33,15 +29,14 @@ def test_web_app_uses_web_shared():
     assert isinstance(meta["sources"], list)
 
 
-def test_build_preview_base_scheme():
+def test_build_preview_base_scheme(offline_task_dir, tmp_path, monkeypatch):
     """验证基本打表回放预览生成。"""
-    campuses = web_shared.list_campuses()
-    if not campuses:
-        pytest.skip("没有找到校区任务表目录")
-    first_campus = next(iter(campuses))
-    first_task = campuses[first_campus][0]
-
-    out = web_shared.build_preview({"scheme": ["base"], "campus": [first_campus], "task": [first_task]})
+    folder = Path(offline_task_dir)
+    monkeypatch.setattr(web_shared, "_plan_base", partial(web_shared._plan_base, send_dir=str(tmp_path / "send")))
+    campuses = web_shared.list_campuses(str(folder.parent))
+    assert campuses == {folder.name: ["offline.json"]}
+    out = web_shared.build_preview(
+        {"scheme": ["base"], "campus": [folder.name], "task": ["offline.json"]}, base_dir=str(folder.parent))
     assert "error" not in out
     assert "ref" in out
     assert "send" in out

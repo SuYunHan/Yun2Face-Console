@@ -10,11 +10,31 @@ import pytest
 
 import task_tools
 import web_app
+from conftest import offline_task
 
 ROOT = Path(__file__).parents[1]
-TASKS_FCH = ROOT / "tasks_fch"
 APP_JS = ROOT / "web" / "app.js"
 INDEX_HTML = ROOT / "web" / "index.html"
+MALE_FILES = ("fixture_male_a.json", "fixture_male_b.json", "fixture_male_c.json")
+FEMALE_FILE = "fixture_female.json"
+
+
+@pytest.fixture(autouse=True)
+def isolate_groups_sidecar(tmp_path, monkeypatch):
+    # 不读取本机的历史分组，测试数据只来自临时目录。
+    monkeypatch.setattr(task_tools, "TASK_GROUPS_FILE", str(tmp_path / "task_groups.json"))
+
+
+@pytest.fixture
+def task_library(tmp_path, monkeypatch):
+    folder = tmp_path / "tasks_fch"
+    folder.mkdir()
+    for name in MALE_FILES:
+        (folder / name).write_text(json.dumps(offline_task(count=18, group="male")), encoding="utf-8")
+    (folder / FEMALE_FILE).write_text(json.dumps(offline_task(count=15, group="female")), encoding="utf-8")
+    (folder / "fixture_unassigned.json").write_text(json.dumps(offline_task()), encoding="utf-8")
+    monkeypatch.setitem(web_app.CFG, "project", str(tmp_path))
+    return folder
 
 
 @pytest.fixture
@@ -34,7 +54,7 @@ def schedule_store(monkeypatch):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_manual_task_group_and_no_auto_inference(tmp_path):
+def test_manual_task_group_and_no_auto_inference(tmp_path, task_library):
     """测试取消自动推断，纯手动分组体系。"""
     # 1. 未手动配置的任务表，哪怕里程 < 1.5km 或文件名带 female，绝不会被自动划分组别
     assert task_tools.get_task_group("unassigned_route.json", groups_map={}) == ""
@@ -65,39 +85,35 @@ def test_manual_task_group_and_no_auto_inference(tmp_path):
     assert res3["group"] == ""
     assert res3["group_label"] == "未分组"
 
-    # 3. 验证现有 tasks_fch 下的任务表手动分组状态：tasklist_0~7 为男组，tasklist_8 为女组
-    s0 = task_tools.task_summary(str(TASKS_FCH / "tasklist_0.json"))
+    # 用户数据可显式指定分组，未指定的表不猜测组别。
+    s0 = task_tools.task_summary(str(task_library / MALE_FILES[0]))
     assert s0["group"] == "male"
     assert s0["group_label"] == "男组"
 
-    s8 = task_tools.task_summary(str(TASKS_FCH / "tasklist_8.json"))
+    s8 = task_tools.task_summary(str(task_library / FEMALE_FILE))
     assert s8["group"] == "female"
     assert s8["group_label"] == "女组"
 
 
-def test_list_tasks_groups_and_api():
+def test_list_tasks_groups_and_api(task_library):
     """测试任务列表与分组摘要。"""
-    tasks = web_app.list_tasks_for(str(ROOT), "tasks_fch")
-    assert len(tasks) >= 9
+    tasks = web_app.list_tasks_for(str(task_library.parent), task_library.name)
+    assert len(tasks) == len(MALE_FILES) + 2
     groups = web_app._group_tasks_summary(tasks)
     assert "male" in groups
     assert "female" in groups
 
-    male_files = groups["male"]
-    female_files = groups["female"]
-
-    # 验证现有 9 张表的手动分组归属
-    for i in range(8):
-        assert f"tasklist_{i}.json" in male_files
-    assert "tasklist_8.json" in female_files
+    assert set(groups["male"]) == set(MALE_FILES)
+    assert groups["female"] == [FEMALE_FILE]
+    assert any(t["file"] == "fixture_unassigned.json" and not t["group"] for t in tasks)
 
 
-def test_schedule_options_and_random_group_pick(schedule_store):
+def test_schedule_options_and_random_group_pick(schedule_store, task_library):
     """测试定时任务配置 task_group 时，_schedule_run_options 动态随机抽表。"""
     # 1. 男组配置
     opts_male = {
         "mode": "dry",
-        "project": str(ROOT),
+        "project": str(task_library.parent),
         "task_folder": "tasks_fch",
         "task_file": "male",
         "task_group": "male",
@@ -107,14 +123,13 @@ def test_schedule_options_and_random_group_pick(schedule_store):
     assert cleaned["task_file"] == "male"
 
     # 模拟多次运行抽表，验证均从男组中抽取且各次具备随机性
-    male_pool = {f"tasklist_{i}.json" for i in range(8)}
+    male_pool = set(MALE_FILES)
     picked_male_files = set()
     for _ in range(30):
         run_opts = web_app._schedule_run_options(cleaned)
         picked_file = run_opts.get("task_file")
         assert picked_file in male_pool
         assert run_opts["task_group"] == "male"
-        assert picked_file != "tasklist_8.json"  # 绝不能抽到女组表
         picked_male_files.add(picked_file)
 
     # 30 次随机抽取应该覆盖至少 2 种以上不同的男组表
@@ -123,7 +138,7 @@ def test_schedule_options_and_random_group_pick(schedule_store):
     # 2. 女组配置
     opts_female = {
         "mode": "dry",
-        "project": str(ROOT),
+        "project": str(task_library.parent),
         "task_folder": "tasks_fch",
         "task_file": "female",
         "task_group": "female",
@@ -132,11 +147,11 @@ def test_schedule_options_and_random_group_pick(schedule_store):
     assert cleaned_female["task_group"] == "female"
 
     run_opts_f = web_app._schedule_run_options(cleaned_female)
-    assert run_opts_f["task_file"] == "tasklist_8.json"
+    assert run_opts_f["task_file"] == FEMALE_FILE
     assert run_opts_f["task_group"] == "female"
 
 
-def test_schedule_step_and_run_now_records_last_task_file(schedule_store, monkeypatch):
+def test_schedule_step_and_run_now_records_last_task_file(schedule_store, monkeypatch, task_library):
     """测试定时调度与立即运行时，记录每次随机抽中的 last_task_file。"""
     fired = []
     monkeypatch.setattr(web_app, "start_run",
@@ -147,7 +162,7 @@ def test_schedule_step_and_run_now_records_last_task_file(schedule_store, monkey
         "time_of_day": "07:30",
         "options": {
             "mode": "dry",
-            "project": str(ROOT),
+            "project": str(task_library.parent),
             "task_folder": "tasks_fch",
             "task_file": "male",
             "task_group": "male",
@@ -158,14 +173,14 @@ def test_schedule_step_and_run_now_records_last_task_file(schedule_store, monkey
     res = web_app.run_schedule_now(item["id"])
     assert res.get("id") == "run_test_id"
     assert len(fired) == 1
-    assert item["last_task_file"] in {f"tasklist_{i}.json" for i in range(8)}
+    assert item["last_task_file"] in MALE_FILES
     assert fired[0]["task_file"] == item["last_task_file"]
 
     # 触发定时步进
     item["next_run"] = 1000.0
     web_app._schedule_step(now=1010.0)
     assert len(fired) == 2
-    assert item["last_task_file"] in {f"tasklist_{i}.json" for i in range(8)}
+    assert item["last_task_file"] in MALE_FILES
     assert fired[1]["task_file"] == item["last_task_file"]
 
 
@@ -196,7 +211,7 @@ def test_ui_contains_grouping_and_male_female_options():
     assert "formatDaysOfWeek" in js
 
 
-def test_time_range_validation_and_scheduling(schedule_store):
+def test_time_range_validation_and_scheduling(schedule_store, task_library):
     """测试运行时间范围格式校验、随机时刻调度与兼容性。"""
     from datetime import datetime, timezone, timedelta
     tz8 = timezone(timedelta(hours=8))
@@ -344,19 +359,19 @@ def test_days_of_week_normalization_and_scheduling(schedule_store):
     assert web_app._schedule_next_run_matches(updated) is True
 
 
-def test_task_randomization_and_group_constraints(tmp_path, schedule_store):
+def test_task_randomization_and_group_constraints(tmp_path, schedule_store, task_library):
     """测试男组与女组任务表随机化后的指标刚性约束：
     1. 男组：平均步频 60~280 步/min，配速 3~13 min/km，距离 > 1.6km；
     2. 女组：平均步频 60~280 步/min，配速 3~13 min/km，距离 > 1.2km 且 < 1.6km。
     """
     # 1. 针对男组与女组原表多次随机化校验
-    t0_path = str(TASKS_FCH / "tasklist_0.json")
-    t8_path = str(TASKS_FCH / "tasklist_8.json")
+    male_path = str(task_library / MALE_FILES[0])
+    female_path = str(task_library / FEMALE_FILE)
 
     # 男组随机化测试（50 次随机）
     for seed in range(50):
         out_male = task_tools.randomize_task(
-            t0_path, str(tmp_path / f"male_{seed}.json"), group="male", seed=seed * 31 + 7
+            male_path, str(tmp_path / f"male_{seed}.json"), group="male", seed=seed * 31 + 7
         )
         data = out_male["data"]
         dist = data["recordMileage"]
@@ -373,7 +388,7 @@ def test_task_randomization_and_group_constraints(tmp_path, schedule_store):
     # 女组随机化测试（50 次随机）
     for seed in range(50):
         out_female = task_tools.randomize_task(
-            t8_path, str(tmp_path / f"female_{seed}.json"), group="female", seed=seed * 43 + 13
+            female_path, str(tmp_path / f"female_{seed}.json"), group="female", seed=seed * 43 + 13
         )
         data = out_female["data"]
         dist = data["recordMileage"]
@@ -412,7 +427,7 @@ def test_task_randomization_and_group_constraints(tmp_path, schedule_store):
     assert any("配速" in e for e in v_bad_male["errors"])
 
     # 3. 运行前准备 _prepare_task_dir 在男/女组下的随机化与隔离验证
-    dir_m, note_m, pick_m = web_app._prepare_task_dir(str(ROOT), "tasks_fch", "male", "rTESTMALE")
+    dir_m, note_m, pick_m = web_app._prepare_task_dir(str(task_library.parent), "tasks_fch", "male", "rTESTMALE")
     try:
         assert pick_m == dir_m
         assert "已选定男组任务表" in note_m or "已从男组随机抽取" in note_m
@@ -429,7 +444,7 @@ def test_task_randomization_and_group_constraints(tmp_path, schedule_store):
     finally:
         web_app._cleanup_task_pick(pick_m)
 
-    dir_f, note_f, pick_f = web_app._prepare_task_dir(str(ROOT), "tasks_fch", "female", "rTESTFEMALE")
+    dir_f, note_f, pick_f = web_app._prepare_task_dir(str(task_library.parent), "tasks_fch", "female", "rTESTFEMALE")
     try:
         assert pick_f == dir_f
         assert "已选定女组任务表" in note_f or "已从女组随机抽取" in note_f

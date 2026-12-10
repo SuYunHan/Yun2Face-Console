@@ -1,10 +1,56 @@
 from base64 import b64decode
+from configparser import ConfigParser
 from io import BytesIO
+from pathlib import Path
 
 import pytest
 from PIL import Image
 
 import web_app
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.0.2.10", "example.invalid"])
+def test_cli_rejects_non_loopback_listeners(host, capsys):
+    with pytest.raises(SystemExit) as caught:
+        web_app.main(["--host", host])
+    assert caught.value.code == 2
+    assert "仅允许回环地址" in capsys.readouterr().err
+
+
+def test_remote_deploy_snippet_requires_tls_and_auth_before_proxying():
+    deploy = Path(web_app.HERE) / "deploy"
+    config = (deploy / "nginx-console.conf").read_text(encoding="utf-8")
+    server_directives, locations = config.split("location / {", 1)
+    assert "if ($scheme != https)" in server_directives and "return 403;" in server_directives
+    assert 'auth_basic "Yun console";' in server_directives
+    assert "auth_basic_user_file /etc/nginx/yun-console.htpasswd;" in server_directives
+    assert "satisfy all;" in server_directives and "auth_basic off" not in locations
+    assert "location ^~ /api/" in locations and "proxy_pass http://127.0.0.1:8765;" in locations
+    assert 'proxy_set_header Authorization "";' in locations
+
+
+def test_create_account_uses_blank_template_not_main_config(tmp_path, monkeypatch):
+    master = tmp_path / "config.ini"
+    old = ("[User]\ntoken = main-token\nuuid = main-device\n[Login]\nusername = main-user\n"
+           "password = main-password\n[Yun]\nprivatekey = main-key\nproxy = main-proxy\n")
+    master.write_text(old, encoding="utf-8")
+    for key, leaf in {"project": ".", "config_root": "accounts", "photos": "photos", "annos": "annos"}.items():
+        monkeypatch.setitem(web_app.CFG, key, str(tmp_path / leaf))
+
+    client = web_app.app.test_client()
+    options = {"action": "create", "student": "NewAccount"}
+    assert client.post("/api/students", json=options).status_code == 200
+    path = tmp_path / "accounts" / "NewAccount" / "config.ini"
+    new = ConfigParser()
+    new.read(path, encoding="utf-8")
+    for section, keys in {"User": ("token", "uuid", "map_key"), "Login": ("username", "password"),
+                          "Yun": ("privatekey", "proxy", "cipherkey", "cipherkeyencrypted")}.items():
+        assert all(new[section][key] == "" for key in keys)
+    assert new["Run"]["split_count"] == "10"
+    first = path.read_bytes()
+    assert client.post("/api/students", json=options).status_code == 400
+    assert path.read_bytes() == first
+    assert master.read_text(encoding="utf-8") == old
 
 
 @pytest.mark.parametrize("path", ["/", "/index.html", "/app.js", "/static/app.js", "/api/missing"])

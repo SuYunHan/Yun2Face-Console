@@ -8,17 +8,26 @@ import pytest
 import main as M
 import yun_route as R
 import yun_http as H
+from conftest import offline_task
 from test_main_phase_a import CFG, _home, _responder
 
-ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT/'tasks_fch/tasklist_0.json'        # 任意来源皆可：2.2km 任务表
-DEMO_SOURCE = ROOT/'tasks_fch/tasklist_1.json'   # 历史演示包基准来源
+SOURCE_NAME = 'geometry-fixture.json'
+
+
+def source_dict():
+    return offline_task(count=34, step_m=50)
+
+
+def source_path(tmp_path):
+    path = tmp_path / SOURCE_NAME
+    path.write_text(json.dumps(source_dict()), encoding='utf-8')
+    return path
 
 
 def config(tmp_path, **updates):
     # 默认关掉三个抽签（偏移 0 + 精确里程），让流程用例可复现；
     # 抽签行为由 test_rhythm_offsets_* 专门覆盖。
-    cfg = {'source_json': str(SOURCE), 'coordinate_system': 'GCJ-02', 'distance_m': 1000,
+    cfg = {'source_json': str(source_path(tmp_path)), 'coordinate_system': 'GCJ-02', 'distance_m': 1000,
            'pace_min_km': 6.0, 'cadence_spm': 160, 'sample_seconds': 1, 'seed': 31337,
            'pace_offset_pct': 0, 'cadence_offset_pct': 0, 'length_offset_pct': 0}
     cfg.update(updates)
@@ -27,17 +36,13 @@ def config(tmp_path, **updates):
     return path
 
 
-def source_dict():
-    return json.loads(SOURCE.read_text(encoding='utf-8-sig'))
-
-
 def test_deform_task_consistency(tmp_path):
     task = R.generate(config(tmp_path))
     meta = task['metadata']
     assert meta['engine'] == 'deform'
     assert meta['coordinate_system'] == 'GCJ-02'
     assert meta['seed'] == 31337
-    assert meta['source'] == SOURCE.name
+    assert meta['source'] == SOURCE_NAME
     data = task['data']
     pts = data['pointsList']
     assert data['duration'] == 360
@@ -61,17 +66,13 @@ def test_deform_task_consistency(tmp_path):
     assert R.generate(config(tmp_path, seed=123))['data']['pointsList'] != pts
 
 
-def test_deform_matches_demo_scale():
-    """当前样例任务表（安徽邮电）的形变基准：301 点 / 1.698km / 平均 5.66m。
-
-    这条断言把当前样例的形变尺度钉死在回归里：改动 DEMO_PROFILE 默认值或形变算法
-    都会让它失败，必须是有意为之。
-    """
-    out = R.deform_geometry(R.load_points(DEMO_SOURCE), seed=31337)
+def test_deform_matches_demo_scale(tmp_path):
+    """用固定的合成线段锁定默认形变的重采样与尺度，不使用用户路线。"""
+    out = R.deform_geometry(R.load_points(source_path(tmp_path)), seed=31337)
     gaps = [R.distance(a, b) for a, b in zip(out, out[1:])]
-    assert len(out) == 301
+    assert len(out) == 300
     assert sum(gaps)/1000 == pytest.approx(1.698, abs=0.01)
-    assert sum(gaps)/len(gaps) == pytest.approx(5.66, abs=0.3)   # 5.5m 等弧长重采样
+    assert sum(gaps)/len(gaps) == pytest.approx(5.68, abs=0.3)   # 5.5m 等弧长重采样
 
 
 @pytest.mark.parametrize('updates', [
@@ -89,12 +90,12 @@ def test_invalid_config_fails(tmp_path, updates):
 
 def test_rhythm_offsets_within_ten_percent_and_consistent(tmp_path):
     """三个参数各自 ±10% 抽签，且每点配速/间隔与总体值自洽（不是逐点乱偏）。"""
-    _, metrics = R.load_source(SOURCE)
-    # 样例表缺少可信的逐点 speed 时 metrics 为 None，生成器退回 cfg 默认 6.0 分/公里
+    source = source_path(tmp_path)
+    _, metrics = R.load_source(source)
     base_pace = metrics.get('pace_min_km') or 6.0
     lengths = set()
     for seed in (31337, 31338, 31339):
-        cfg = {'source_json': str(SOURCE), 'coordinate_system': 'GCJ-02', 'sample_seconds': 2, 'seed': seed}
+        cfg = {'source_json': str(source), 'coordinate_system': 'GCJ-02', 'sample_seconds': 2, 'seed': seed}
         task = R.generate_cfg(cfg, Path('.'))
         meta, data = task['metadata'], task['data']
         pts = data['pointsList']
@@ -114,9 +115,10 @@ def test_rhythm_offsets_within_ten_percent_and_consistent(tmp_path):
 
 def test_distance_window_retry_then_failure(tmp_path):
     """里程区间：区间内抽中即用；抽不中换种子重抽，5 次失败后如实报错。"""
-    _, metrics = R.load_source(SOURCE)
+    source = source_path(tmp_path)
+    _, metrics = R.load_source(source)
     base = metrics['length_m']
-    cfg = {'source_json': str(SOURCE), 'coordinate_system': 'GCJ-02', 'sample_seconds': 2,
+    cfg = {'source_json': str(source), 'coordinate_system': 'GCJ-02', 'sample_seconds': 2,
            'seed': 31337, 'min_distance_m': base*0.8, 'max_distance_m': base*1.2}
     task = R.generate_cfg(cfg, Path('.'))
     assert 1 <= task['metadata']['attempt'] <= R.MAX_ATTEMPTS
@@ -130,7 +132,7 @@ def test_distance_window_retry_then_failure(tmp_path):
 
 def test_source_cadence_gate_ignores_implausible_field(tmp_path):
     """来源 runStep 不合理（折合步频超出 110~220 spm）时不采信，退回名义步频。"""
-    raw = json.loads((ROOT/'tasks_fch/tasklist_1.json').read_text(encoding='utf-8-sig'))
+    raw = source_dict()
     for point in raw['data']['pointsList']:
         point['runStep'] = '99999'          # 折合步频远超上限
     src_path = tmp_path/'implausible.json'
@@ -173,7 +175,7 @@ def test_source_formats_all_accepted(tmp_path):
 
 
 def test_polygon_is_optional_but_validated(tmp_path):
-    route = R.deform_geometry(R.load_points(SOURCE), seed=31337)
+    route = R.deform_geometry(R.load_points(source_path(tmp_path)), seed=31337)
     lons = [p[0] for p in route]
     lats = [p[1] for p in route]
     assert R.generate(config(tmp_path))['data']['recordMileage'] > 0      # 不给围栏：允许

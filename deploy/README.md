@@ -22,23 +22,34 @@ sudo systemctl stop yunfornewversion-web.service
 sudo journalctl -u yunfornewversion-web.service -f
 ```
 
-默认 API 监听 `127.0.0.1:8765`。在现有 Nginx 站点里加入以下配置，让 Nginx 从 `web/` 提供页面与脚本，并把 `/api/` 转发给 Flask。将 `web/api-config.js` 中的 `window.YUN_API_BASE_URL` 设为空字符串，让浏览器使用同源 API。
+## 通过 HTTPS 远程访问
 
-```nginx
-root /opt/yunForNewVersion/web;
-index index.html;
+API 只允许监听回环地址，默认是 `127.0.0.1:8765`。远程访问时，把 [nginx-console.conf](nginx-console.conf) 纳入独立 HTTPS 站点；它对页面、静态资源和 API 都要求 Basic Auth，不把代理认证凭据传给 Flask。不要把 8765 端口直接发布，也不要把这个片段放入明文 HTTP 站点。生产环境用页面同源 API（`YUN_API_BASE_URL` 为 `''`）。
 
-location / {
-    try_files $uri $uri/ =404;
-}
+控制台新建学号只使用随仓库提供的 [空白账号模板](account-config.example.ini)，不会继承主项目的账号或密钥。新建后请为对应学号单独填写学校、账号和部署所需参数。
 
-location /api/ {
-    client_max_body_size 0;
-    proxy_pass http://127.0.0.1:8765;
-}
+先安装提供 `htpasswd` 的 `apache2-utils`，首次创建密码文件并安装配置片段（以下示例使用 Ubuntu 的 Nginx worker 组 `www-data`）：
+
+```bash
+sudo htpasswd -cB /etc/nginx/yun-console.htpasswd console-admin
+sudo chown root:www-data /etc/nginx/yun-console.htpasswd
+sudo chmod 0640 /etc/nginx/yun-console.htpasswd
+sudo install -m 0644 deploy/nginx-console.conf /etc/nginx/snippets/yun-console.conf
 ```
 
-旧版站点若把所有请求转发给后端，需要替换为以上静态文件与 `/api/` 配置，并重启后端。控制台可读取和修改本机数据，远程访问时请通过现有认证或私有网络提供访问。
+以后更新账号时使用 `htpasswd -B`，不要再次用 `-c` 覆盖现有密码文件。在已有证书的 HTTPS `server { ... }` 块内删除旧的 `root`、`index` 和未鉴权的控制台转发规则，替换成：
+
+```nginx
+include /etc/nginx/snippets/yun-console.conf;
+```
+
+执行 `sudo nginx -t && sudo systemctl reload nginx`；检查失败则不重载，先修正配置。验证时请把下方地址换成自己的 HTTPS 站点：未认证访问页面和 API 均应返回 `401`，输入正确密码后 API 应返回 `200`。
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' https://console.example.com/
+curl -sS -o /dev/null -w '%{http_code}\n' https://console.example.com/api/students
+curl -sS -u console-admin -o /dev/null -w '%{http_code}\n' https://console.example.com/api/students
+```
 
 自定义 Python 或运行用户：
 

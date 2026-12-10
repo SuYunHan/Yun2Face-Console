@@ -1145,16 +1145,7 @@ class Yun_For_New:
             print(f"[尾批] 暂存尾部 {len(points)} 点；由状态检查 → 尾批 → finish 链处理")
 
     def do_by_points_map(self, path='./tasks', random_choose=False, isDrift=False):
-        # 目录缺失时给出可操作的提示（而不是 os.listdir 的原始异常）：
-        # 本仓库已按使用方要求清理掉重复的任务表副本（tasks_gl/tasks_xc 与 tasks_fch 内容完全相同）。
-        if not os.path.isdir(path):
-            available = sorted(d for d in os.listdir('.')
-                               if d.startswith('tasks_') and os.path.isdir(d))
-            raise FileNotFoundError(
-                f"任务表目录不存在: {path}（可用: {available or '无'}）。"
-                "请用 -t 指定任务表目录，或选择上面列出的可用目录")
-        files = os.listdir(path)
-        files.sort()
+        files = _task_json_names(path)
         if not random_choose:
             print("检测到可用表格：[输入-1随机选择，输入序号选择对应task]")
             print(files)
@@ -1550,6 +1541,17 @@ def run_dry(cfg_path: str, task_path: str, args):
     return client  # 供测试/审阅者检查 fake.calls
 
 
+def _task_json_names(path):
+    try:
+        with os.scandir(path) as entries:
+            names = sorted(e.name for e in entries if e.is_file() and e.name.lower().endswith('.json'))
+    except (FileNotFoundError, NotADirectoryError):
+        names = []
+    if not names:
+        raise FileNotFoundError(f"没有可用的 JSON 任务表：{path}。请先添加自己的任务表，或用 -t 指定目录。")
+    return names
+
+
 def main(run=True):
     args = parse_args()
     route_path = getattr(args, 'route_config', None)
@@ -1559,6 +1561,8 @@ def main(run=True):
     args.generated_task = yun_route.generate(resolve_cli_path(route_path)) if route_path else None
     cfg_path = resolve_cli_path(args.config_path) if args.config_path else project_resource("config.ini")
     task_path = resolve_cli_path(args.task_path) if args.task_path else project_resource("tasks_fch")
+    if args.generated_task is None and (args.dry_run or (run and args.auto_run)):
+        _task_json_names(task_path)
 
     # 设置全局变量（快照）并构建统一客户端
     user_info = set_args(cfg_path)
@@ -1632,6 +1636,7 @@ def main(run=True):
                             return
                     else:
                         path = "./tasks_else"
+                    _task_json_names(path)
                     isDrift = input("是否为数据添加漂移：[y/n]")
                     if isDrift == 'y':
                         driftChoice = True

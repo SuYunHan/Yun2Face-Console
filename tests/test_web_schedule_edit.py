@@ -4,6 +4,7 @@ import json
 import shutil
 import subprocess
 import uuid
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -124,6 +125,36 @@ def test_update_schedule_rejects_bad_time_and_missing_id(schedule_store):
 
     with pytest.raises(KeyError):
         web_app.update_schedule({"id": "s404"})
+
+
+def test_rejected_schedule_edit_leaves_memory_and_disk_unchanged(schedule_store):
+    item = _create()
+    before = deepcopy(item)
+    saved = (schedule_store / "schedules.json").read_bytes()
+    response = web_app.app.test_client().post("/api/schedules", json={
+        "action": "update", "id": item["id"], "name": "bad edit", "time_of_day": "12:00",
+        "days_of_week": [3], "enabled": False, "options": [],
+    })
+
+    assert response.status_code == 400
+    assert web_app.SCHEDULES[item["id"]] == before
+    assert (schedule_store / "schedules.json").read_bytes() == saved
+
+
+def test_schedule_edit_does_not_publish_on_persist_failure(schedule_store, monkeypatch):
+    item = _create()
+    before = deepcopy(item)
+    saved = (schedule_store / "schedules.json").read_bytes()
+
+    def reject_replace(source, destination):
+        raise OSError("fixture: cannot replace")
+
+    monkeypatch.setattr(web_app.os, "replace", reject_replace)
+    with pytest.raises(OSError, match="cannot replace"):
+        web_app.update_schedule({"id": item["id"], "name": "unsaved"})
+    assert web_app.SCHEDULES[item["id"]] == before
+    assert (schedule_store / "schedules.json").read_bytes() == saved
+    assert not (schedule_store / "schedules.json.tmp").exists()
 
 
 def test_create_schedule_still_normalizes_time(schedule_store):

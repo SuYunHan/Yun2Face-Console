@@ -1766,7 +1766,7 @@ img.zoom {
           <b hidden>随机种子</b><input id="routeSeed" type="number" value="31337" hidden>
           <b hidden>采样间隔 / s</b><input id="routeInterval" type="number" value="2" min="1" hidden>
         </div>
-        <div id="routeHint" class="hint" style="margin-top:8px">默认使用 tasks_fch/tasklist_0.json。</div>
+        <div id="routeHint" class="hint" style="margin-top:8px">请先添加自己的任务表，再选择要预览的数据。</div>
       </div>
       <div class="routegrid" style="margin-top:14px">
         <div class="routebox">
@@ -2025,7 +2025,7 @@ img.zoom {
         <span class="hint">编辑当前项目 config.ini；敏感字段留空会保留原值</span>
         <div class="spacer"></div>
         <button onclick="loadControlConfig()">重新读取</button>
-        <button class="primary" onclick="saveControlConfig()">保存配置</button>
+        <button id="configSave" class="primary" onclick="saveControlConfig()" disabled>保存配置</button>
       </header>
       <div id="configForm"></div>
       <div id="configStatus" class="hint"></div>
@@ -2090,6 +2090,6 @@ img.zoom {
 </dialog>
 
 <script src="api-config.js?v=20261130"></script>
-<script src="app.js?v=20261202-stats-eff"></script>
+<script src="app.js?v=20261210-account-isolation"></script>
 </body>
 </html>

@@ -15,7 +15,6 @@ import yun_http as yh
 from conftest import FIXTURES
 
 CFG = os.path.join(FIXTURES, "test_config.ini")
-TASKS = os.path.join(FIXTURES, "tasks")
 
 
 def _home(**over):
@@ -79,11 +78,11 @@ def test_face_gate_N_passes_without_network(loaded):
 
 
 # ---------------------------------------------------------------- loader 字段保真（评审 2.2：不得丢 runStep）
-def test_loader_preserves_run_step(loaded):
+def test_loader_preserves_run_step(loaded, offline_task_dir):
     fake, client = make_client()
     yun = M.Yun_For_New(auto_generate_task=False, client=client, home_info=_home())
     yun.start()
-    yun.do_by_points_map(path=TASKS, random_choose=True, isDrift=False)
+    yun.do_by_points_map(path=offline_task_dir, random_choose=True, isDrift=False)
     splits = [c for c in fake.calls
               if urlparse(c["url"]).path.endswith("/run/splitPointCheating")]
     # 二返修 S1：尾批（2 点）暂存，批末不再无条件发送——do 后只有 1 个 split
@@ -112,10 +111,10 @@ def test_loader_preserves_run_step(loaded):
 
 
 # ---------------------------------------------------------------- dry-run（§3-A.5）
-def test_dry_run_uses_fake_transport_only(loaded, capsys):
+def test_dry_run_uses_fake_transport_only(loaded, capsys, offline_task_dir):
     args = argparse.Namespace(dry_run=True, drift=False,
                               dry_home=os.path.join(M.PROJECT_ROOT, "dry_run_home.json"))
-    client = M.run_dry(CFG, TASKS, args)
+    client = M.run_dry(CFG, offline_task_dir, args)
     fake = client.transport
     paths = [urlparse(c["url"]).path for c in fake.calls]
     assert paths[0].endswith("/run/getHomeRunInfo")
@@ -131,16 +130,29 @@ def test_dry_run_uses_fake_transport_only(loaded, capsys):
         assert secret not in out
 
 
-def test_dry_run_face_gate_stops_loudly(loaded, tmp_path, capsys):
+def test_dry_run_face_gate_stops_loudly(loaded, tmp_path, capsys, offline_task_dir):
     home = _home(runFaceStatus="Y")
     p = tmp_path / "home.json"
     p.write_text(json.dumps(home), encoding="utf-8")
     args = argparse.Namespace(dry_run=True, drift=False, dry_home=str(p))
     with pytest.raises(yh.FaceRequiredError):
-        M.run_dry(CFG, TASKS, args)
+        M.run_dry(CFG, offline_task_dir, args)
 
 
 # ---------------------------------------------------------------- CLI 兼容（评审 2.1.3）
+@pytest.mark.parametrize("exists", [False, True])
+def test_auto_mode_without_user_tasks_stops_before_account_load(tmp_path, monkeypatch, exists):
+    folder = tmp_path / "tasks_local"
+    if exists:
+        folder.mkdir()
+        (folder / "notes.txt").touch()
+        (folder / "not_a_task.json").mkdir()
+    monkeypatch.setattr(sys, "argv", ["main.py", "-a", "-t", str(folder)])
+    monkeypatch.setattr(M, "set_args", lambda *a: pytest.fail("应先验证本地任务表"))
+    with pytest.raises(FileNotFoundError, match="请先添加自己的任务表"):
+        M.main()
+
+
 @pytest.mark.parametrize("argv,expect", [
     (["prog", "-f", "a.ini", "-t", "t_dir", "-a", "-d"],
      {"config_path": "a.ini", "task_path": "t_dir", "auto_run": True, "drift": True}),

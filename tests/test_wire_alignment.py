@@ -18,7 +18,6 @@ import yun_http as yh
 from conftest import FIXTURES
 
 CFG = os.path.join(FIXTURES, "test_config.ini")
-TASKS = os.path.join(FIXTURES, "tasks")
 
 
 @pytest.fixture()
@@ -97,11 +96,11 @@ def test_gzip_apk_header_bytes_match_jdk():
 
 
 # ------------------------------------------------------------ split 体
-def test_split_body_matches_uppointsmodel(loaded):
+def test_split_body_matches_uppointsmodel(loaded, offline_task_dir):
     fake, client = _client()
     yun = M.Yun_For_New(auto_generate_task=False, client=client, home_info=_home())
     yun.start()
-    yun.do_by_points_map(path=TASKS, random_choose=True, isDrift=False)
+    yun.do_by_points_map(path=offline_task_dir, random_choose=True, isDrift=False)
     body = _calls(fake, "/run/splitPointCheating")[0]["business"]
     assert "_raw" not in body and "_undecodable" not in body
     assert list(body) == list(M._SPLIT_BODY_ORDER)
@@ -171,11 +170,11 @@ def test_start_body_all_strings(loaded):
     assert body == {"raRunArea": "A", "raType": "T1", "raId": "900001"}
 
 
-def test_finish_body_p1_order_and_types(loaded):
+def test_finish_body_p1_order_and_types(loaded, offline_task_dir):
     fake, client = _client()
     yun = M.Yun_For_New(auto_generate_task=False, client=client, home_info=_home())
     yun.start()
-    yun.do_by_points_map(path=TASKS, random_choose=True, isDrift=False)
+    yun.do_by_points_map(path=offline_task_dir, random_choose=True, isDrift=False)
     yun.finish_by_points_map()
     body = _calls(fake, "/run/finish")[0]["business"]
     assert list(body) == ["manageList", "recordMileage", "recodeCadence",
