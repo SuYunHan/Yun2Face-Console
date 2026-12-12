@@ -33,13 +33,15 @@ const elements = Object.create(null);
 const $ = id => elements[id] ??= new Element();
 const requests = [];
 const context = vm.createContext({
-  assert, $, requests,
-  S: {student: 'A'}, log: () => {}, loadStudents: async () => {}, loadImages: async () => {},
+  assert, $, requests, setSelectedScheduleDays: () => {},
+  S: {student: 'A', revision: 0}, SCH: {revision: 0}, log: () => {}, loadStudents: async () => {}, loadImages: async () => {},
   document: {createElement: tag => new Element(tag), querySelectorAll: () => $('configForm').inputs()},
   api: (url, body) => new Promise((resolve, reject) => requests.push({url, body, resolve, reject})),
 });
 const tested = between('async function selectStudent(', '/* ---------------------------------------------------------------- 列表 */')
-  + between('let statisticsRevision', 'const HISTORY')
+  + between('let statisticsRevision', 'function setResult(')
+  + between('function readUpload(', 'async function newStudent(')
+  + between('async function loadSchedulePhotos(', 'function renderScheduleOrphans(')
   + between('const CONTROL_CONFIG', 'function escHtml');
 const watchdog = setTimeout(() => { console.error('unsettled UI test'); process.exitCode = 1; }, 2000);
 vm.runInContext(tested + process.argv[2], context)
@@ -116,4 +118,40 @@ def test_statistics_ignore_stale_successes_and_errors():
         assert.match($('statsMessage').textContent, /数据来源：B/);
         assert.match($('statsGrid').innerHTML, /<strong>21<\/strong>/);
         assert.doesNotMatch($('statsGrid').innerHTML, /<strong>57<\/strong>/);
+    """)
+
+
+def test_pending_upload_and_schedule_photos_are_discarded_on_switch():
+    _run_js(r"""
+        let finish;
+        globalThis.FileReader = class {
+          readAsDataURL() { finish = () => this.onload(); }
+        };
+        const pending = uploadPicked({files: [{name: 'a.png'}, {name: 'b.png'}]});
+        const schedule = loadSchedulePhotos();
+        await selectStudent('B', false);
+        finish();
+        requests[0].resolve({images:[{name:'a.png', stem:'a'}]});
+        await Promise.all([pending, schedule]);
+        assert.equal(requests.length, 1, 'no upload to B');
+        assert.equal(SCH.photos.length, 0);
+        assert.equal($('schSave').disabled, true);
+    """)
+
+
+def test_history_reset_and_late_preview_cannot_save_under_other_account():
+    _run_js(r"""
+        HISTORY.terms = [{value:'term'}];
+        HISTORY.runs = [{id:'one'}];
+        HISTORY.owner = 'A';
+        HISTORY.record = {data:{pointsList:[{}]}};
+        const history = previewHistory(0);
+        await selectStudent('B', false);
+        requests[0].resolve({data:{pointsList:[{}]}});
+        await history;
+        assert.equal($('historySave').disabled, true);
+        assert.equal(HISTORY.record, null);
+        assert.equal(HISTORY.runs.length, 0);
+        await saveHistoryPreview();
+        assert.equal(requests.length, 1);
     """)

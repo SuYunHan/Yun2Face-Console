@@ -26,6 +26,7 @@ import time
 import requests
 import json
 import configparser
+from config_store import save_identity
 import copy
 import hashlib
 from typing import List, Dict, Optional
@@ -282,17 +283,8 @@ def recover_token() -> Optional[str]:
 
 def _save_token_to_config(conf_path: str, result) -> None:
     """把续期得到的新 token 写回配置（仅 --reauth-save-token 时调用）。"""
-    token, device_id, device_name, uuid_value, sys_edition = result
     try:
-        conf = configparser.ConfigParser()
-        conf.read(conf_path, encoding="utf-8")
-        conf.set("User", "token", token)
-        conf.set("User", "uuid", uuid_value)
-        conf.set("User", "device_id", device_id)
-        conf.set("User", "device_name", device_name)
-        conf.set("User", "sys_edition", sys_edition)
-        with open(conf_path, "w+", encoding="utf-8") as fh:
-            conf.write(fh)
+        save_identity(conf_path, result)
         print(f"[续期] 新 token 已写回 {conf_path}（下次运行无需登录）")
     except Exception as exc:  # noqa: BLE001
         print(f"[续期] 写回 token 失败（不影响本次运行）：{exc}")
@@ -468,15 +460,7 @@ def noTokenLogin(conf_path: str = None):
         TokenWrite = input()
         if TokenWrite == 'y':
             # 评审 2.1.5：写回必须落到本次实际使用的配置路径，不再硬编码 ./config.ini
-            config = configparser.ConfigParser()
-            config.read(conf_path, encoding='utf-8')
-            config.set('User', 'token', token)
-            config.set('User', 'uuid', uuid)
-            config.set('User', 'device_id', DeviceId)
-            config.set('User', 'device_name', DeviceName)
-            config.set('User', 'sys_edition', sys_edition)
-            with open(conf_path, 'w+', encoding='utf-8') as f:
-                config.write(f)
+            save_identity(conf_path, login_result)
         return token, DeviceId, DeviceName, uuid, sys_edition
     elif LoginChoice == 'n':
         print("由于缺少token退出")
@@ -745,7 +729,11 @@ class Yun_For_New:
         self.raDislikes = data['raDislikes']
         self.raMinDislikes = data['raDislikes']
         self.raSingleMileageMin = data['raSingleMileageMin'] + single_mileage_min_offset
-        self.raSingleMileageMax = data['raSingleMileageMax'] + single_mileage_max_offset
+        cap = data.get('raSingleMileageMax')
+        if (isinstance(cap, bool) or not isinstance(cap, (int, float))
+                or not math.isfinite(cap) or cap <= 0):
+            raise DecodeException("raSingleMileageMax 必须为有限正数")
+        self.raSingleMileageMax = cap + single_mileage_max_offset
         self.raCadenceMin = data['raCadenceMin'] + cadence_min_offset
         self.raCadenceMax = data['raCadenceMax'] + cadence_max_offset
         points = data['points'].split('|')
@@ -1160,6 +1148,21 @@ class Yun_For_New:
             print("随机选择：" + file)
         with open(file, 'r', encoding='utf-8') as f:
             self.task_map = json.loads(f.read())
+        # Validate the complete input before consuming even the first batch.
+        previous = {"runMileage": 0, "runTime": 0, "runStep": 0}
+        for index, point in enumerate(self.task_map['data']['pointsList'], 1):
+            if not isinstance(point, dict):
+                raise ValueError(f"第 {index} 点回退或非法")
+            for field, last in previous.items():
+                if field == "runStep" and field not in point:
+                    continue  # 旧表允许缺省步数
+                try:
+                    value = float(point[field])
+                except (KeyError, ValueError, TypeError, OverflowError) as exc:
+                    raise ValueError(f"第 {index} 点 {field} 回退或非法") from exc
+                if not math.isfinite(value) or value < last or isinstance(point[field], bool):
+                    raise ValueError(f"第 {index} 点 {field} 回退或非法")
+                previous[field] = value
         if isDrift:
             self.task_map = add_drift(self.task_map)
         points = []
@@ -1582,7 +1585,7 @@ def main(run=True):
         if len(my_token) == 0:
             result = noTokenLogin(cfg_path)
             if result is None:
-                return
+                return 1
             # 评审 P1：登录后同步内存客户端（含新学校地址），不只更新全局值
             apply_login_result(*result, conf_path=cfg_path)
 
@@ -1701,10 +1704,13 @@ def main(run=True):
         if args.generated_task is not None:
             # 自动生成任务失败必须以非零退出，不等待不可见的 input()。
             raise
-        print("跑步失败了，错误信息：")
-        print(e)
-        input()
+        print("[失败]", e)
+        if not args.auto_run and sys.stdin.isatty():
+            input()
+    else:
+        return 0
+    return 1
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

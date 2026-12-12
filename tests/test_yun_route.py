@@ -389,7 +389,6 @@ def test_deform_profile_override_changes_geometry_only_within_limits(tmp_path):
         'geometry_spacing_m'] == 8.0
 
 
-@pytest.mark.skip(reason="当前分支未实现学校点数/里程上限的有限正数校验（上游旧行为，未移植）")
 @pytest.mark.parametrize('cap', [float('nan'), float('inf'), 0, -1])
 def test_invalid_school_cap_rejected_before_start(cap):
     with pytest.raises(H.DecodeException, match='有限正数'):
@@ -412,7 +411,6 @@ def test_legacy_map_without_run_step_keeps_batch_and_finish_consistent(tmp_path)
     assert fake.calls[-1]['router'] == '/run/finish'
 
 
-@pytest.mark.skip(reason="当前分支未实现任务表数值兜底校验（上游旧行为，未移植）")
 @pytest.mark.parametrize('field,value', [
     ('runMileage', -1), ('runTime', -1), ('runStep', -1),
 ])

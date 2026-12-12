@@ -6,11 +6,13 @@ import argparse
 import base64
 import configparser
 import glob
+from functools import wraps
 import hashlib
 import io
 import ipaddress
 import itertools
 import json
+import math
 import mimetypes
 import os
 import random
@@ -32,6 +34,8 @@ if os.name == "nt" and os.path.isdir(_LIB) and _LIB not in sys.path:
     sys.path.append(_LIB)
 
 import core  # noqa: E402
+from config_store import edit_config, existing_key, save_identity
+from task_storage import atomic_json, atomic_write, staged_file, publish
 import face_check  # noqa: E402
 import node_manager  # noqa: E402
 import task_tools  # noqa: E402
@@ -49,10 +53,11 @@ PHOTO_EXT = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 NAME_RE = re.compile(r"^[A-Za-z0-9_\-\u4e00-\u9fff]{1,64}$")
 # 文件名：允许点号（扩展名），但显式禁止 "." ".." 与路径分隔符（见 _safe_name）
 FILE_RE = re.compile(r"^[A-Za-z0-9_\-\u4e00-\u9fff. ]{1,120}$")
-STEM_RE = re.compile(r"^[A-Za-z0-9_\-\u4e00-\u9fff ]{1,96}$")
+STEM_RE = FILE_RE
 
 # 全局：检测器与文件写入的并发保护（Pillow/cv2 的模块级对象不是线程安全的）
 _LOCK = threading.RLock()
+_LOG_LOCK = threading.RLock()
 SCHEDULE_LOCK = threading.RLock()
 
 CFG = {
@@ -135,20 +140,7 @@ def _read_run_file(path: str, *, legacy: bool = False) -> Dict[str, Any] | None:
 
 
 def _write_run_file(path: str, records: Dict[str, Any]) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(records, fh, ensure_ascii=False, indent=2)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+    atomic_json(path, records)
 
 
 def _iter_run_store_files() -> List[str]:
@@ -188,7 +180,10 @@ def _remove_empty_run_dir(path: str) -> None:
 
 def _run_record(run: Dict[str, Any]) -> Dict[str, Any]:
     record = {k: v for k, v in run.items() if k not in {"proc", "_store_path"}}
-    record["lines"] = list(run.get("lines") or [])[-RUN_LINE_CAP:]
+    with _LOG_LOCK:
+        lines = run.get("lines") or []
+        record["line_offset"] = run.get("line_offset", 0) + max(0, len(lines) - RUN_LINE_CAP)
+        record["lines"] = lines[-RUN_LINE_CAP:]
     return record
 
 
@@ -293,39 +288,51 @@ def _mask_line(line: str) -> str:
     return line
 
 
-def _reader(run_id: str, stream) -> None:
-    """后台线程：逐行读子进程输出，带脱敏与容量上限。"""
-    run = RUNS.get(run_id)
-    if run is None:
-        return
+def _save_run_status(run):
     try:
-        for raw in iter(stream.readline, b""):
-            text = raw.decode("utf-8", "replace").rstrip("\r\n")
-            # tqdm 用 \r 覆盖同一行，这里拆开，避免日志被压成一行
-            for piece in text.split("\r"):
-                if piece.strip():
-                    run["lines"].append(_mask_line(piece))
-            if len(run["lines"]) > RUN_LINE_CAP * 2:
-                run["lines"] = run["lines"][-RUN_LINE_CAP:]
-        if len(run["lines"]) > RUN_LINE_CAP:
-            run["lines"] = run["lines"][-RUN_LINE_CAP:]
         _persist_run(run)
-    except Exception as exc:  # noqa: BLE001
-        run["lines"].append(f"[读输出异常] {type(exc).__name__}: {exc}")
-    finally:
+    except Exception:
+        run["warning"] = "运行记录保存失败，请核对当前进程，勿重复启动"
+        app.logger.exception("运行 %s 的记录保存失败", run["id"])
+
+
+def _trim_lines(run):
+    excess = len(run["lines"]) - RUN_LINE_CAP
+    if excess > 0:
+        run["line_offset"] = run.get("line_offset", 0) + excess
+        del run["lines"][:excess]
+
+
+def _reader(run_id: str, stream) -> None:
+    with stream:
+        run = RUNS.get(run_id)
+        if run is None:
+            return
         try:
-            stream.close()
-        except Exception:  # noqa: BLE001
-            pass
+            for raw in iter(stream.readline, b""):
+                text = raw.decode("utf-8", "replace").rstrip("\r\n")
+                lines = [_mask_line(piece) for piece in text.split("\r") if piece.strip()]
+                with _LOG_LOCK:
+                    run["lines"].extend(lines)
+                    if len(run["lines"]) > RUN_LINE_CAP * 2:
+                        _trim_lines(run)
+        except Exception as exc:
+            with _LOG_LOCK:
+                run["lines"].append(f"[读输出异常] {type(exc).__name__}: {exc}")
+        finally:
+            with _LOG_LOCK:
+                _trim_lines(run)
 
 
-def _watcher(run_id: str) -> None:
+def _watcher(run_id: str, reader=None) -> None:
     """后台线程：等进程结束，判定结果。"""
     run = RUNS.get(run_id)
     if run is None:
         return
     proc = run["proc"]
     rc = proc.wait()
+    if reader is not None:
+        reader.join()
     run["returncode"] = rc
     run["ended"] = time.time()
     tail = "\n".join(run["lines"][-40:])
@@ -365,14 +372,15 @@ def _watcher(run_id: str) -> None:
         run["status"] = "done"
     else:
         run["status"] = "failed"
-    if run.get("mode") != "dry" and run.get("node_id"):
-        if node_manager.is_http_405_error(tail):
-            node_manager.record_node_405(run["node_id"], "运行日志捕获 HTTP 405")
-        elif run["status"] == "done":
-            node_manager.record_node_ok(run["node_id"])
-    _persist_run(run)
-    # 单表运行结束就清掉临时目录（失败/被停止也一样）。
-    _cleanup_task_pick(run.get("pick_dir"))
+    try:
+        if run.get("mode") != "dry" and run.get("node_id"):
+            if node_manager.is_http_405_error(tail):
+                node_manager.record_node_405(run["node_id"], "运行日志捕获 HTTP 405")
+            elif run["status"] == "done":
+                node_manager.record_node_ok(run["node_id"])
+    finally:
+        _save_run_status(run)
+        _cleanup_task_pick(run.get("pick_dir"))
 
 
 def _python_exe() -> str:
@@ -638,16 +646,31 @@ def start_run(opts: Dict[str, Any]) -> Dict[str, Any]:
             "task_folder": folder,
             "config": cfgp, "project": os.path.basename(account_dir),
             "student": opts.get("student") or "",
+            "face_student": opts.get("face_student") or "",
             "account_dir": account_dir,
             "node_id": active_node.get("id", "direct"),
             "node_name": active_node.get("name", "本机直连"),
             "failover_from": failover_from,
             "note": note, "verdict": "", "pick_dir": pick_dir,
         }
-        threading.Thread(target=_reader, args=(run_id, proc.stdout), daemon=True).start()
-        threading.Thread(target=_watcher, args=(run_id,), daemon=True).start()
-        _persist_run(RUNS[run_id])
-        return {"id": run_id, "argv": argv, "note": note,
+        run = RUNS[run_id]
+        try:
+            reader = threading.Thread(target=_reader, args=(run_id, proc.stdout), daemon=True)
+            reader.start()
+            threading.Thread(target=_watcher, args=(run_id, reader), daemon=True).start()
+        except (OSError, RuntimeError):
+            # Popen already succeeded. Never report a retryable launch failure.
+            run["warning"] = "进程监控启动失败，已请求终止，请确认进程状态"
+            app.logger.exception("启动监控线程失败")
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+                run.update(status="failed", ended=time.time(), returncode=proc.returncode)
+                _cleanup_task_pick(pick_dir)
+            except (OSError, subprocess.TimeoutExpired):
+                app.logger.exception("无法确认进程已终止")
+        _save_run_status(run)
+        return {"id": run_id, "argv": argv, "note": note, "warning": run.get("warning", ""),
                 "task_file": effective_task_file, "task_group": norm_group or None,
                 "node_id": active_node.get("id", "direct"),
                 "node_name": active_node.get("name", "本机直连"),
@@ -658,8 +681,13 @@ def run_view(run_id: str, since: int = 0) -> Dict[str, Any]:
     run = RUNS.get(run_id)
     if run is None:
         raise FileNotFoundError(f"没有这个运行: {run_id}")
-    lines = run["lines"]
-    return {"id": run_id, "status": run["status"], "verdict": run.get("verdict", ""),
+    with _LOG_LOCK:
+        offset = run.get("line_offset", 0)
+        total = offset + len(run["lines"])
+        start = max(offset, since) if since <= total else offset
+        lines = run["lines"][start - offset:]
+        status = run["status"]
+    return {"id": run_id, "status": status, "verdict": run.get("verdict", ""),
             "returncode": run["returncode"], "mode": run["mode"],
             "task_file": run.get("task_file"), "task_group": run.get("task_group"),
             "task_folder": run.get("task_folder"),
@@ -668,8 +696,8 @@ def run_view(run_id: str, since: int = 0) -> Dict[str, Any]:
             "failover_from": run.get("failover_from", ""),
             "started": run["started"], "ended": run["ended"],
             "elapsed": round((run["ended"] or time.time()) - run["started"], 1),
-            "total_lines": len(lines), "since": since,
-            "lines": lines[since:], "argv": " ".join(run["argv"])}
+            "total_lines": total, "since": start, "warning": run.get("warning", ""),
+            "lines": lines, "argv": " ".join(run["argv"])}
 
 
 def stop_run(run_id: str, force: bool = False) -> Dict[str, Any]:
@@ -697,8 +725,9 @@ def stop_run(run_id: str, force: bool = False) -> Dict[str, Any]:
 
 def list_runs() -> List[Dict[str, Any]]:
     out = []
-    for rid, run in RUNS.items():
+    for rid, run in list(RUNS.items()):
         out.append({"id": rid, "status": run["status"], "verdict": run.get("verdict", ""),
+                    "warning": run.get("warning", ""),
                     "mode": run["mode"], "task_file": run.get("task_file"),
                     "task_group": run.get("task_group"),
                     "task_folder": run.get("task_folder"),
@@ -764,20 +793,9 @@ def schedule_timezone_info() -> Dict[str, Any]:
 def _persist_schedules(snapshot: Optional[Dict[str, Any]] = None) -> None:
     """在统一调度锁内安全落盘；同目录替换保证读者看不到半写文件。"""
     with SCHEDULE_LOCK:
-        os.makedirs(RUN_DATA_DIR, exist_ok=True)
-        tmp = SCHEDULES_FILE + ".tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(SCHEDULES if snapshot is None else snapshot, fh, ensure_ascii=False, indent=2)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, SCHEDULES_FILE)
-        finally:
-            if os.path.exists(tmp):
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
+        if app.config.get("SCHEDULE_STORE_ERROR"):
+            raise ValueError(app.config["SCHEDULE_STORE_ERROR"])
+        atomic_json(SCHEDULES_FILE, SCHEDULES if snapshot is None else snapshot)
 
 
 def _load_schedules() -> None:
@@ -785,36 +803,65 @@ def _load_schedules() -> None:
     with SCHEDULE_LOCK:
         if not os.path.isfile(SCHEDULES_FILE):
             return
-        try:
-            with open(SCHEDULES_FILE, "r", encoding="utf-8") as fh:
-                SCHEDULES.update(json.load(fh) or {})
-            now = time.time()
-            changed = False
-            for item in SCHEDULES.values():
-                # 兼容旧版记录迁移
-                if not item.get("time_of_day"):
-                    item["time_of_day"] = "07:30"
-                    changed = True
-                if not item.get("days_of_week"):
-                    item["days_of_week"] = [1, 2, 3, 4, 5, 6, 7]
-                    changed = True
-                # 纠正“按服务器本地时区算出来”的旧 next_run。
-                if not _schedule_next_run_matches(item):
-                    item["next_run"] = _next_daily(item.get("time_of_day", "07:30"), now, days_of_week=item.get("days_of_week"))
-                    item.pop("retry_at", None)
-                    changed = True
-            nums = [int(str(k).lstrip("s")) for k in SCHEDULES
-                    if str(k).lstrip("s").isdigit()]
-            _SCHEDULE_SEQ = itertools.count(max(nums, default=0) + 1)
-            if changed:
-                _persist_schedules()
-        except Exception:
-            return
+        with open(SCHEDULES_FILE, encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if not isinstance(loaded, dict):
+            raise ValueError("定时任务存储损坏，未加载或写入")
+        now = time.time()
+        changed = False
+        for sid, item in loaded.items():
+            if not isinstance(item, dict) or item.get("id") != sid:
+                raise ValueError(f"定时任务 {sid} 结构无效")
+            _clean_schedule_options(item.get("options"))
+            if not isinstance(item.get("enabled", True), bool):
+                raise ValueError(f"定时任务 {sid} 启用状态无效")
+            for key in ("next_run", "retry_at"):
+                if key in item and item[key] is not None:
+                    stamp = float(item[key])
+                    if not math.isfinite(stamp):
+                        raise ValueError(f"定时任务 {sid} 的时间无效")
+                    item[key] = stamp
+            if not item.get("time_of_day"):
+                item["time_of_day"] = "07:30"
+                changed = True
+            _validate_time_of_day(item["time_of_day"])
+            if not item.get("days_of_week"):
+                item["days_of_week"] = list(range(1, 8))
+                changed = True
+            _normalize_days_of_week(item["days_of_week"])
+            if item.pop("dispatch_pending", False):
+                item["enabled"] = False
+                item["last_error"] = "上次启动结果未确认，已暂停，请核对记录后再启用"
+                item.pop("retry_at", None)
+                changed = True
+            if not _schedule_next_run_matches(item):
+                _refresh_next_run(item, now)
+                changed = True
+        if changed:
+            _persist_schedules(loaded)
+        SCHEDULES.clear()
+        SCHEDULES.update(loaded)
+        nums = [int(k[1:]) for k in loaded if re.fullmatch(r"s[0-9]+", k)]
+        _SCHEDULE_SEQ = itertools.count(max(nums, default=0) + 1)
+
+
+def _schedule_for_edit(sid):
+    item = SCHEDULES[str(sid)]
+    if item.get("dispatch_pending"):
+        raise ValueError("任务正在启动，请稍后再操作")
+    return item
+
+
+def _store_schedule(item):
+    sid = item["id"]
+    _persist_schedules({**SCHEDULES, sid: item})
+    SCHEDULES[sid] = item
+    return item
 
 
 def list_schedules() -> List[Dict[str, Any]]:
     with SCHEDULE_LOCK:
-        out = list(SCHEDULES.values())
+        out = [dict(item) for item in SCHEDULES.values()]
         out.sort(key=lambda x: x.get("created", 0), reverse=True)
         return out
 
@@ -928,9 +975,7 @@ def create_schedule(body: Dict[str, Any]) -> Dict[str, Any]:
             "options": _clean_schedule_options(body.get("options")),
             "last_run": None, "last_started": None, "last_error": "",
         }
-        SCHEDULES[sid] = item
-        _persist_schedules()
-        return item
+        return _store_schedule(item)
 
 
 def update_schedule(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -942,9 +987,7 @@ def update_schedule(body: Dict[str, Any]) -> Dict[str, Any]:
     """
     with SCHEDULE_LOCK:
         sid = str(body.get("id") or "")
-        original = SCHEDULES.get(sid)
-        if original is None:
-            raise KeyError(sid)
+        original = _schedule_for_edit(sid)
         item = dict(original)
         now = time.time()
         if "name" in body:
@@ -974,9 +1017,7 @@ def update_schedule(body: Dict[str, Any]) -> Dict[str, Any]:
             item["options"] = merged
         item["last_error"] = ""
         item["updated"] = now
-        _persist_schedules({**SCHEDULES, sid: item})
-        SCHEDULES[sid] = item
-        return item
+        return _store_schedule(item)
 
 
 def _refresh_next_run(item: Dict[str, Any], now: float | None = None, *, advance: bool = False) -> None:
@@ -995,98 +1036,133 @@ def set_schedule_enabled(sid: str, enabled: bool) -> Dict[str, Any]:
     重新启用会把过期的真实任务立刻触发一次。
     """
     with SCHEDULE_LOCK:
-        item = SCHEDULES.get(str(sid))
-        if item is None:
-            raise KeyError(sid)
-        item["enabled"] = bool(enabled)
-        if item["enabled"]:
+        item = dict(_schedule_for_edit(sid), enabled=bool(enabled))
+        if enabled:
             _refresh_next_run(item)
             item["last_error"] = ""
-        _persist_schedules()
-        return item
+        return _store_schedule(item)
 
 
 def delete_schedule(sid: str) -> None:
     with SCHEDULE_LOCK:
-        SCHEDULES.pop(str(sid), None)
-        _persist_schedules()
+        if str(sid) not in SCHEDULES:
+            return
+        _schedule_for_edit(sid)
+        snapshot = SCHEDULES.copy()
+        del snapshot[str(sid)]
+        _persist_schedules(snapshot)
+        del SCHEDULES[str(sid)]
+
+
+def _running(item):
+    proc = RUNS.get(item.get("last_run"), {}).get("proc")
+    return proc is not None and proc.poll() is None
+
+
+def _reserve_dispatch(item):
+    # A crash between spawning and saving must not replay this occurrence.
+    pending = dict(item, dispatch_pending=True)
+    _persist_schedules({**SCHEDULES, item["id"]: pending})
+    item.update(pending)
+
+
+def _dispatch(item, when, clock, *, manual=False):
+    # The reservation rejects concurrent edits/starts for this item only.
+    result = error = None
+    try:
+        opts = _schedule_run_options(item.get("options") or {})
+        result = start_run(opts)
+    except Exception as exc:
+        error = exc
+
+    with SCHEDULE_LOCK:
+        updated = item.copy()
+        updated.pop("dispatch_pending", None)
+        if error is None:
+            updated.update(last_run=result["id"], last_started=when,
+                           last_error=result.get("warning", ""))
+            selected = result.get("task_file") or opts.get("task_file")
+            if selected:
+                updated["last_task_file"] = selected
+            if not manual:
+                updated["last_fired"] = when
+                _refresh_next_run(updated, clock(), advance=True)
+        else:
+            updated["last_error"] = str(error)[:300]
+            if not manual:
+                failed = clock()
+                retry = failed + SCHEDULE_RETRY_SEC
+                if retry <= _schedule_retry_deadline(item, item["next_run"]):
+                    updated["retry_at"] = retry
+                else:
+                    _refresh_next_run(updated, failed, advance=True)
+        try:
+            _persist_schedules({**SCHEDULES, item["id"]: updated})
+        except (OSError, ValueError, TypeError):
+            # Keep the on-disk reservation. Do not repeat a possibly live run.
+            item.update(enabled=False, last_error="启动结果保存失败，任务已暂停，请核对运行记录")
+            item.pop("dispatch_pending", None)
+            if result is not None:
+                item["last_run"] = result["id"]
+                result["warning"] = item["last_error"]
+                app.logger.exception("定时任务启动结果保存失败")
+                return result
+            raise
+        item.clear()
+        item.update(updated)
+    if manual and error is not None:
+        raise error
+    return result
 
 
 def run_schedule_now(sid: str) -> Dict[str, Any]:
     with SCHEDULE_LOCK:
-        item = SCHEDULES.get(str(sid))
-        if item is None:
-            raise KeyError(sid)
-        run_opts = _schedule_run_options(item.get("options") or {})
-        result = start_run(run_opts)
-        item["last_run"] = result.get("id")
-        item["last_started"] = time.time()
-        if result.get("task_file") or run_opts.get("task_file"):
-            item["last_task_file"] = result.get("task_file") or run_opts.get("task_file")
-        _persist_schedules()
-        return result
+        item = _schedule_for_edit(sid)
+        if _running(item):
+            raise ValueError("该任务仍在运行")
+        _reserve_dispatch(item)
+    return _dispatch(item, time.time(), time.time, manual=True)
 
 
 def _schedule_step(now: float | None = None, *, stagger: float = 0.0) -> int:
-    """处理一轮到点的定时任务，返回发生状态变化的条数（调用方据此落盘）。
-
-    - 晚到不超过 SCHEDULE_GRACE_SEC：照常执行；
-    - 晚到超过宽限：判定为错过，跳过本次并把 next_run 顺延到下一个未来时间；
-    - 启动失败：仅在原计划的宽限和允许时段内重试，不移动原计划时间；
-    - 同一轮多个任务：相邻启动之间 sleep(stagger) 秒，错峰启动。
-    """
     clock = time.time if now is None else lambda: now
+    changed = 0
+    pause = False
     with SCHEDULE_LOCK:
-        changed = 0
-        fired = 0
-        for item in list(SCHEDULES.values()):
-            if not item.get("enabled", True):
+        ids = list(SCHEDULES)
+    for sid in ids:
+        with SCHEDULE_LOCK:
+            item = SCHEDULES.get(sid)
+            if not item or not item.get("enabled", True) or item.get("dispatch_pending"):
                 continue
-            next_run = float(item.get("next_run", 0) or 0)
-            retry_at = float(item.get("retry_at", 0) or 0)
+            planned = float(item["next_run"])
+            retry_at = float(item.get("retry_at") or 0)
             when = clock()
-            if max(next_run, retry_at) > when:
+            if max(planned, retry_at) > when or _running(item):
                 continue
-            # 检查上一次运行是否仍在进行中（防止并发重复执行同一任务）
-            last_run_id = item.get("last_run")
-            if last_run_id and last_run_id in RUNS:
-                last_proc = RUNS[last_run_id].get("proc")
-                if last_proc and last_proc.poll() is None:
-                    continue
-            deadline = (_schedule_retry_deadline(item, next_run) if retry_at
-                        else next_run + SCHEDULE_GRACE_SEC)
-            if when <= deadline and fired and stagger > 0:
-                time.sleep(stagger)
-                when = clock()
+            deadline = (_schedule_retry_deadline(item, planned) if retry_at
+                        else planned + SCHEDULE_GRACE_SEC)
+        if when <= deadline and pause and stagger > 0:
+            time.sleep(stagger)
+            pause = False
+        with SCHEDULE_LOCK:
+            if (SCHEDULES.get(sid) is not item or item.get("dispatch_pending")
+                    or not item.get("enabled", True) or item["next_run"] != planned
+                    or float(item.get("retry_at") or 0) != retry_at or _running(item)):
+                continue
+            when = clock()
             if when > deadline:
-                _refresh_next_run(item, when, advance=True)
-                item["last_skipped"] = when
-                item["skipped_count"] = int(item.get("skipped_count", 0) or 0) + 1
+                skipped = dict(item, last_skipped=when, skipped_count=int(item.get("skipped_count") or 0) + 1)
+                _refresh_next_run(skipped, when, advance=True)
+                _persist_schedules({**SCHEDULES, sid: skipped})
+                item.clear()
+                item.update(skipped)
                 changed += 1
                 continue
-            try:
-                run_opts = _schedule_run_options(item.get("options") or {})
-                result = start_run(run_opts)
-                item["last_run"] = result.get("id")
-                item["last_started"] = when
-                item["last_fired"] = when
-                if result.get("task_file") or run_opts.get("task_file"):
-                    item["last_task_file"] = result.get("task_file") or run_opts.get("task_file")
-                _refresh_next_run(item, clock(), advance=True)
-                item["last_error"] = ""
-                fired += 1
-            except Exception as exc:  # noqa: BLE001
-                item["last_error"] = str(exc)[:300]
-                failed_at = clock()
-                retry_at = failed_at + SCHEDULE_RETRY_SEC
-                if retry_at <= _schedule_retry_deadline(item, next_run):
-                    item["retry_at"] = retry_at
-                else:
-                    _refresh_next_run(item, failed_at, advance=True)
-            changed += 1
-        if changed:
-            _persist_schedules()
-        return changed
+            _reserve_dispatch(item)
+        pause = _dispatch(item, when, clock) is not None or pause
+        changed += 1
+    return changed
 
 
 def _schedule_loop() -> None:
@@ -1244,22 +1320,7 @@ def is_auth_failure(exc: Exception) -> bool:
 
 def persist_login_result(config_name: str, result: tuple) -> None:
     """把 Login.main 返回的凭据写回指定学号配置。"""
-    token, device_id, device_name, uuid_value, sys_edition = result
-    conf = configparser.ConfigParser()
-    conf.read(config_name, encoding="utf-8")
-    if not conf.has_section("User"):
-        conf.add_section("User")
-    values = {
-        "token": token,
-        "device_id": device_id,
-        "device_name": device_name,
-        "uuid": uuid_value,
-        "sys_edition": sys_edition,
-    }
-    for key, value in values.items():
-        conf.set("User", key, str(value or ""))
-    with open(config_name, "w", encoding="utf-8") as fh:
-        conf.write(fh)
+    save_identity(config_name, result)
 
 
 def _call_with_405_failover(config_path: str, fn, *, primary_client=None):
@@ -1731,7 +1792,7 @@ def _thumb(stu: str, name: str, max_side: int = 420) -> bytes:
     """生成缩略图（带磁盘缓存；原图很大，直接发给浏览器会卡）。"""
     p = photo_path(stu, name)
     st = os.stat(p)
-    key = f"{stu}__{name}__{int(st.st_mtime)}__{st.st_size}__{max_side}.jpg"
+    key = f"{stu}__{name}__{st.st_mtime_ns}__{st.st_size}__{max_side}.jpg"
     cache = os.path.join(CACHE_DIR, key)
     if os.path.isfile(cache):
         with open(cache, "rb") as fh:
@@ -1743,8 +1804,7 @@ def _thumb(stu: str, name: str, max_side: int = 420) -> bytes:
         buf = io.BytesIO()
         im.save(buf, "JPEG", quality=82)
     data = buf.getvalue()
-    with open(cache, "wb") as fh:
-        fh.write(data)
+    atomic_write(cache, data)
     return data
 
 
@@ -1776,9 +1836,7 @@ def do_autodetect(stu: str, name: str, save: bool = True) -> dict:
         return {"ok": False, "errors": ["自动检测未找到人脸"]}
     ann = face_check.detection_to_json(p, det)
     if save:
-        os.makedirs(os.path.dirname(ap), exist_ok=True)
-        with open(ap, "w", encoding="utf-8") as fh:
-            json.dump(ann, fh, ensure_ascii=False, indent=2)
+        atomic_json(ap, ann)
     return {"ok": True, "annotation": ann, "saved": save}
 
 
@@ -2116,28 +2174,24 @@ def control_config(student: str = "") -> dict:
 
 def save_control_config(payload: dict, student: str = "") -> None:
     path = _control_config_path(student)
-    cp = configparser.ConfigParser()
-    cp.optionxform = str  # type: ignore[assignment]
-    cp.read(path, encoding="utf-8")
-    for sec, kv in (payload or {}).items():
-        if not sec or sec.lower() == "default":
-            continue
-        if not cp.has_section(sec):
-            cp.add_section(sec)
-        for key, value in (kv or {}).items():
-            if value in (route_web.KEEP, route_web.MASK):
+    with edit_config(path) as cp:
+        for sec, kv in (payload or {}).items():
+            if not sec or sec.lower() == "default":
                 continue
-            k_str = str(key).strip()
-            v_str = "" if value is None else str(value)
-            if k_str.lower() == "proxy":
-                existing_val = cp.get(sec, k_str, fallback="")
-                if existing_val and v_str == mask_proxy_url(existing_val):
+            if not cp.has_section(sec):
+                cp.add_section(sec)
+            for key, value in (kv or {}).items():
+                if value in (route_web.KEEP, route_web.MASK):
                     continue
-                if v_str.strip():
-                    v_str = node_manager.normalize_proxy(v_str)
-            cp[sec][k_str] = v_str
-    with open(path, "w", encoding="utf-8") as fh:
-        cp.write(fh)
+                k_str = existing_key(cp, sec, str(key).strip())
+                v_str = "" if value is None else str(value)
+                if k_str.lower() == "proxy":
+                    existing_val = cp.get(sec, k_str, fallback="")
+                    if existing_val and v_str == mask_proxy_url(existing_val):
+                        continue
+                    if v_str.strip():
+                        v_str = node_manager.normalize_proxy(v_str)
+                cp[sec][k_str] = v_str
 
 
 # ---------------------------------------------------------------- HTTP
@@ -2170,6 +2224,12 @@ def _invalid_value(exc):
 @app.errorhandler(FileNotFoundError)
 def _missing_file(exc):
     return _err(f"文件不存在: {exc}", 404)
+
+
+@app.errorhandler(OSError)
+def _storage_error(exc):
+    app.logger.error("文件操作失败: %s", exc)
+    return _err("文件操作失败，请检查存储空间、文件权限和服务日志", 500)
 
 
 @app.after_request
@@ -2355,6 +2415,8 @@ def api_get_runs():
 
 @app.get("/api/schedules")
 def api_get_schedules():
+    if app.config.get("SCHEDULE_STORE_ERROR"):
+        return _err(app.config["SCHEDULE_STORE_ERROR"], 503)
     return jsonify(ok=True, schedules=list_schedules(), time_zone=schedule_timezone_info())
 
 
@@ -2534,6 +2596,8 @@ def api_post_runs():
 
 @app.post("/api/schedules")
 def api_post_schedules():
+    if app.config.get("SCHEDULE_STORE_ERROR"):
+        return _err(app.config["SCHEDULE_STORE_ERROR"], 503)
     body = _request_json()
     act = body.get("action")
     if act == "create":
@@ -2571,10 +2635,56 @@ def api_post_schedules():
     return _err("未知 schedules 动作")
 
 
+def _rename_bundle(pairs):
+    moves = [(old, new) for old, new in pairs if os.path.exists(old)]
+    if not moves:
+        raise FileNotFoundError("找不到源文件或目录")
+    if any(os.path.lexists(new) for _, new in pairs):
+        raise ValueError("目标已存在，未执行改名")
+    done = []
+    try:
+        for old, new in moves:
+            os.makedirs(os.path.dirname(new), exist_ok=True)
+            os.rename(old, new)
+            done.append((old, new))
+    except OSError:
+        for old, new in reversed(done):
+            os.rename(new, old)
+        raise
+
+
+def _account_in_use(student):
+    account = os.path.normcase(os.path.abspath(os.path.join(CFG["config_root"], student)))
+
+    def references(options):
+        cfg = options.get("config")
+        return (student in (options.get("student"), options.get("face_student")) or
+                bool(cfg and os.path.normcase(os.path.dirname(os.path.abspath(cfg))) == account))
+
+    return (any(references(item.get("options") or {}) for item in SCHEDULES.values())
+            or any(run.get("status") == "running" and references(run) for run in RUNS.values()))
+
+
+def _serialized_write(fn):
+    @wraps(fn)
+    def handler(*args, **kwargs):
+        with _LOCK:
+            return fn(*args, **kwargs)
+    return handler
+
+
 @app.post("/api/students")
+@_serialized_write
 def api_post_students():
+    with SCHEDULE_LOCK:
+        return _student_action()
+
+
+def _student_action():
     body = _request_json()
     act = body.get("action")
+    if app.config.get("SCHEDULE_STORE_ERROR"):
+        return _err(app.config["SCHEDULE_STORE_ERROR"], 503)
     if act == "create":
         d = _safe_name(body.get("student", ""))
         account_dir = os.path.join(CFG["config_root"], d)
@@ -2583,25 +2693,24 @@ def api_post_students():
             return _err(f"学号已存在: {d}")
         with open(ACCOUNT_CONFIG_TEMPLATE, encoding="utf-8") as template:
             defaults = template.read()
-        os.makedirs(account_dir, exist_ok=True)
         try:
-            with open(config_path, "x", encoding="utf-8",
-                      opener=lambda path, flags: os.open(path, flags, 0o600)) as config_file:
-                config_file.write(defaults)
+            with staged_file(account_dir, defaults.encode("utf-8")) as staged:
+                publish(staged, config_path, overwrite=False)
         except FileExistsError:
             return _err(f"学号已存在: {d}")
         for root in (CFG["photos"], CFG["annos"]):
             os.makedirs(os.path.join(root, d), exist_ok=True)
         return jsonify({"ok": True, "student": d, "config": config_path})
-    if act == "rename":
+    if act in ("rename", "delete"):
         old = _safe_name(body.get("student", ""))
+        if _account_in_use(old):
+            return _err("账号仍关联定时任务或运行中的实例，请先解除关联并等待运行结束")
+    if act == "rename":
         new = _safe_name(body.get("new_student", ""))
-        for root in (CFG["config_root"], CFG["photos"], CFG["annos"]):
-            o, n = os.path.join(root, old), os.path.join(root, new)
-            if os.path.isdir(o):
-                if os.path.exists(n):
-                    return _err(f"目标已存在: {n}")
-                os.rename(o, n)
+        if _account_in_use(new):
+            return _err("目标账号仍有关联任务，请先解除关联")
+        roots = (CFG["config_root"], CFG["photos"], CFG["annos"])
+        _rename_bundle([(os.path.join(root, old), os.path.join(root, new)) for root in roots])
         return jsonify({"ok": True, "student": new})
     if act == "delete":
         d = _safe_name(body.get("student", ""))
@@ -2616,31 +2725,49 @@ def api_post_students():
     return _err("未知 students 动作")
 
 
+def _other_photo(stu, stem, exclude):
+    root = os.path.join(CFG["photos"], _safe_name(stu))
+    return os.path.isdir(root) and any(
+        name.lower().endswith(PHOTO_EXT) and os.path.normcase(name) != os.path.normcase(exclude)
+        and os.path.splitext(name)[0].casefold() == stem.casefold()
+        for name in os.listdir(root)
+    )
+
+
 @app.post("/api/upload")
+@_serialized_write
 def api_post_upload():
     body = _request_json()
-    stu = body.get("student", "")
-    name = body.get("name", "")
-    # 形如 data:image/jpeg;base64,xxxx 或纯 base64
-    data_url = body.get("data", "")
-    if "," in data_url and data_url.strip().startswith("data:"):
-        data_url = data_url.split(",", 1)[1]
-    raw = base64.b64decode(data_url)
-    d = _safe_name(stu)
-    fname = _safe_name(name, FILE_RE)
-    if not fname.lower().endswith(PHOTO_EXT):
-        return _err(f"只接受图片: {PHOTO_EXT}")
-    pdir = os.path.join(CFG["photos"], d)
-    os.makedirs(pdir, exist_ok=True)
-    dst = os.path.join(pdir, fname)
-    if os.path.exists(dst) and not body.get("overwrite"):
+    stu = _safe_name(body.get("student", ""))
+    fname = _safe_name(body.get("name", ""), FILE_RE)
+    dst = photo_path(stu, fname)
+    stem = _safe_name(os.path.splitext(fname)[0], STEM_RE)
+    if _other_photo(stu, stem, fname):
+        return _err("其他扩展名的同名照片会共用标注，请先改名")
+    data_url = body.get("data")
+    if not isinstance(data_url, str):
+        return _err("需要图片数据")
+    try:
+        payload = data_url.partition(",")[2] if data_url.startswith("data:") else data_url
+        raw = base64.b64decode(payload, validate=True)
+        with Image.open(io.BytesIO(raw)) as image:
+            if Image.registered_extensions().get(os.path.splitext(fname)[1].lower()) != image.format:
+                return _err("图片格式与扩展名不符")
+            image.verify()
+        with Image.open(io.BytesIO(raw)) as image:
+            image.load()
+    except (ValueError, OSError, SyntaxError, Image.DecompressionBombError):
+        return _err("图片无法解码，未写入文件")
+    try:
+        with staged_file(os.path.dirname(dst), raw) as staged:
+            publish(staged, dst, overwrite=body.get("overwrite") is True)
+    except FileExistsError:
         return _err(f"已存在: {fname}（勾选覆盖或改名）")
-    with open(dst, "wb") as fh:
-        fh.write(raw)
-    return jsonify({"ok": True, "path": dst, "bytes": len(raw)})
+    return jsonify(ok=True, path=dst, bytes=len(raw))
 
 
 @app.post("/api/annotation")
+@_serialized_write
 def api_post_annotation():
     body = _request_json()
     act = body.get("action")
@@ -2654,18 +2781,18 @@ def api_post_annotation():
             return _err("annotation 必须是对象")
         # 内容绑定：缺 source_sha256 或与照片不符时拒绝保存（不允许无主标注）
         p = photo_path(stu, name or (stem + ".jpg"))
-        if os.path.isfile(p):
-            sha = _sha256_file(p)
-            if not ann.get("source_sha256"):
-                ann["source_sha256"] = sha
-            elif ann["source_sha256"] != sha:
-                return _err("source_sha256 与当前照片不符，拒绝保存"
-                                 "（请先重新检测生成标注）")
+        if not os.path.isfile(p):
+            raise FileNotFoundError(p)
+        if os.path.splitext(os.path.basename(p))[0] != stem:
+            return _err("照片和标注文件名不一致")
+        sha = _sha256_file(p)
+        if not ann.get("source_sha256"):
+            ann["source_sha256"] = sha
+        elif ann["source_sha256"] != sha:
+            return _err("source_sha256 与当前照片不符，拒绝保存（请先重新检测生成标注）")
         ann.setdefault("space", "image")
         ann.setdefault("bind_apply", {"after_exif": True, "mirrored": False})
-        os.makedirs(os.path.dirname(ap), exist_ok=True)
-        with open(ap, "w", encoding="utf-8") as fh:
-            json.dump(ann, fh, ensure_ascii=False, indent=2)
+        atomic_json(ap, ann)
         return jsonify({"ok": True, "path": ap})
     if act == "delete":
         if os.path.isfile(ap):
@@ -2678,25 +2805,25 @@ def api_post_annotation():
         with open(ap, "r", encoding="utf-8") as fh:
             d = json.load(fh)
         removed = d.pop("source_path", None)
-        with open(ap, "w", encoding="utf-8") as fh:
-            json.dump(d, fh, ensure_ascii=False, indent=2)
+        atomic_json(ap, d)
         return jsonify({"ok": True, "removed": removed})
     return _err("未知 annotation 动作")
 
 
 @app.post("/api/photo")
+@_serialized_write
 def api_post_photo():
     body = _request_json()
     act = body.get("action")
     stu = body.get("student", "")
     name = body.get("name", "")
-    stem = body.get("stem") or (os.path.splitext(name)[0] if name else "")
+    stem = os.path.splitext(name)[0]
     if act == "delete":
         p = photo_path(stu, name)
         if os.path.isfile(p):
             os.remove(p)
         ap = anno_path(stu, stem)
-        gone = os.path.isfile(ap)
+        gone = os.path.isfile(ap) and not _other_photo(stu, stem, name)
         if gone:
             os.remove(ap)
         return jsonify({"ok": True, "photo_removed": p,
@@ -2707,14 +2834,15 @@ def api_post_photo():
             return _err(f"新文件名必须是图片: {PHOTO_EXT}")
         p = photo_path(stu, name)
         dst = os.path.join(CFG["photos"], _safe_name(stu), new_name)
-        if os.path.exists(dst):
-            return _err(f"目标已存在: {new_name}")
-        os.rename(p, dst)
-        # 标注跟着改名（内容绑定是哈希，不受影响）
-        old_ap = anno_path(stu, stem)
+        if not os.path.isfile(p):
+            raise FileNotFoundError(p)
         new_stem = os.path.splitext(new_name)[0]
-        if os.path.isfile(old_ap):
-            os.rename(old_ap, anno_path(stu, new_stem))
+        if _other_photo(stu, new_stem, name) or _other_photo(stu, stem, name):
+            return _err("同名照片会共用标注，请先处理同名文件")
+        moves = [(p, dst)]
+        if stem != new_stem:
+            moves.append((anno_path(stu, stem), anno_path(stu, new_stem)))
+        _rename_bundle(moves)
         return jsonify({"ok": True, "name": new_name})
     return _err("未知 photo 动作")
 
@@ -2829,10 +2957,13 @@ def _task_action(body):
             return _err("未配置项目任务目录（启动时用 --project-tasks 指定）")
         os.makedirs(dst_dir, exist_ok=True)
         target = os.path.join(dst_dir, os.path.basename(p))
-        if os.path.exists(target) and not body.get("overwrite"):
-            return _err(f"项目目录已存在同名文件: {target}")
-        import shutil as _sh
-        _sh.copy2(p, target)
+        if os.path.exists(target) and os.path.samefile(p, target):
+            return jsonify(ok=True, path=target, unchanged=True)
+        with open(p, "rb") as source, staged_file(dst_dir, source.read()) as staged:
+            try:
+                publish(staged, target, overwrite=body.get("overwrite") is True)
+            except FileExistsError:
+                return _err(f"项目目录已存在同名文件: {target}")
         return jsonify({"ok": True, "path": target})
     return _err("未知 task 动作")
 
@@ -2847,6 +2978,7 @@ def api_post_check():
 
 
 @app.post("/api/autodetect")
+@_serialized_write
 def api_post_autodetect():
     body = _request_json()
     stu = body.get("student", "")
@@ -2855,6 +2987,7 @@ def api_post_autodetect():
 
 
 @app.post("/api/batch")
+@_serialized_write
 def api_post_batch():
     body = _request_json()
     stu = body.get("student", "")
@@ -2949,8 +3082,14 @@ def main(argv=None) -> int:
         # 上次异常退出可能留下单表临时目录；启动时按已落盘的运行记录清理。
         for _run in list(RUNS.values()):
             _cleanup_task_pick(_run.get("pick_dir"))
-        _load_schedules()
-        threading.Thread(target=_schedule_loop, daemon=True).start()
+        app.config.pop("SCHEDULE_STORE_ERROR", None)
+        try:
+            _load_schedules()
+        except (OSError, ValueError, TypeError, OverflowError):
+            app.config["SCHEDULE_STORE_ERROR"] = "调度已暂停，请检查并恢复 schedules.json 后重启服务"
+            app.logger.exception("定时任务加载失败，已阻止计划和账号目录变更")
+        else:
+            threading.Thread(target=_schedule_loop, daemon=True).start()
 
         ok, why = face_check.detect_available()
         print("=" * 74)

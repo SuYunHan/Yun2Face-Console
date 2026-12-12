@@ -21,6 +21,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 import yun_http
+from config_store import update_section
 from yun_http import YunClient, join_url
 from yun_http import encrypt_sm4, decrypt_sm4  # 兼容旧导出名
 
@@ -103,10 +104,7 @@ def writeUrlToConfig(schoolUrl, schoolId, conf_path=None):
     if schoolUrl != current_school_host or str(schoolId) != current_school_id:
         print("schoolUrl:", schoolUrl)
         print("schoolId:", schoolId)
-        config.set("Yun", "school_host", schoolUrl or "")
-        config.set("Yun", "school_id", str(schoolId))
-        with open(path, 'w', encoding='utf-8') as configfile:
-            config.write(configfile)
+        update_section(path, "Yun", {"school_host": schoolUrl or "", "school_id": schoolId})
     else:
         print("当前学校URL和ID与配置文件中的一致，无需更新。")
 

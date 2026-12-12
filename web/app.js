@@ -205,7 +205,25 @@ async function selectStudent(name, refreshTab = true) {
   if (name !== S.student) {
     resetControlConfig();
     resetStatistics(name);
+    S.revision = (S.revision || 0) + 1;
+    S.images = [];
+    $('rows').innerHTML = '';
+    if ($('edit').open) closeEdit();
+    S.edit = null;
+    resetHistory(name);
+    SCH.revision++;
+    SCH.editing = null;
+    SCH.items = [];
+    SCH.photos = [];
+    for (const id of ['scheduleList', 'schPhoto', 'schDetect', 'schTask', 'schOrphans']) $(id).innerHTML = '';
+    $('schName').value = '';
+    $('schMode').value = 'dry';
+    $('schTimeStart').value = '07:00';
+    $('schTimeEnd').value = '08:00';
+    setSelectedScheduleDays([1, 2, 3, 4, 5, 6, 7]);
+    $('schSave').disabled = true;
   }
+  const revision = S.revision;
   S.student = name;
   $('title').textContent = name;
   $('accountLabel').textContent = name;
@@ -215,8 +233,9 @@ async function selectStudent(name, refreshTab = true) {
     if (toggle.offsetWidth) toggle.focus({ preventScroll: true });
   }
   await loadStudents();
+  if (revision !== S.revision) return;
   await loadImages();
-  if (!refreshTab) return;
+  if (!refreshTab || revision !== S.revision) return;
   if (!$('pane-config').hidden) await loadControlConfig();
   if (!$('pane-stats').hidden) await loadStatistics();
   if (!$('pane-history').hidden) await loadHistoryTerms();
@@ -323,48 +342,84 @@ async function loadStatistics() {
   }
 }
 
-const HISTORY = { terms: [], runs: [], record: null };
+const HISTORY = { terms: [], runs: [], record: null, owner: null, revision: 0 };
+
+function clearHistoryPreview() {
+  HISTORY.record = null;
+  HISTORY.owner = null;
+  $('historySave').disabled = true;
+  $('historyPreviewTitle').textContent = '预览';
+  $('historyJson').textContent = '选择一条记录后查看 JSON 预览。';
+  $('historyMap').hidden = true;
+  $('historyCanvas').hidden = true;
+  return ++HISTORY.revision;
+}
+
+function resetHistory(student) {
+  HISTORY.terms = [];
+  HISTORY.runs = [];
+  $('historyTerm').innerHTML = '';
+  $('historyRuns').innerHTML = '';
+  $('historyStudent').textContent = student || '请选择学号';
+  $('historyMessage').textContent = '';
+  return clearHistoryPreview();
+}
 async function loadHistoryTerms() {
+  const revision = resetHistory(S.student);
   if (!S.student) { $('historyStudent').textContent = '请选择学号'; return; }
   $('historyStudent').textContent = S.student;
   $('historyMessage').textContent = '正在读取学期…';
   try {
     const j = await api('/api/history/terms?student=' + encodeURIComponent(S.student));
+    if (revision !== HISTORY.revision) return;
     HISTORY.terms = j.terms || [];
     $('historyTerm').innerHTML = HISTORY.terms.map((t, i) => `<option value="${i}">${t.key || t.sjd}</option>`).join('');
     $('historyMessage').textContent = `${HISTORY.terms.length} 个学期`;
     await loadHistoryRuns();
-  } catch (e) { $('historyMessage').textContent = e.message; }
+  } catch (e) { if (revision === HISTORY.revision) $('historyMessage').textContent = e.message; }
 }
 async function loadHistoryRuns() {
+  const revision = clearHistoryPreview();
+  HISTORY.runs = [];
+  $('historyRuns').innerHTML = '';
   const term = HISTORY.terms[Number($('historyTerm').value)];
   if (!term) return;
   try {
     const j = await api(`/api/history/runs?student=${encodeURIComponent(S.student)}&table=${encodeURIComponent(term.value || '')}`);
+    if (revision !== HISTORY.revision) return;
     HISTORY.runs = j.runs || [];
     $('historyRuns').innerHTML = HISTORY.runs.length ? `<table><thead><tr><th>时间</th><th>里程</th><th>状态</th><th>操作</th></tr></thead><tbody>` +
       HISTORY.runs.map((r, i) => `<tr><td>${r.recordEndTime || r.endTime || '—'}</td><td>${r.recordMileage ?? '—'} km</td><td>${r.isQualified === '1' ? '合格' : '不合格'}</td><td><button onclick="previewHistory(${i})">预览</button></td></tr>`).join('') + '</tbody></table>' : '<div class="hint">该学期没有历史记录。</div>';
-  } catch (e) { $('historyRuns').innerHTML = `<span class="badge b-bad">${e.message}</span>`; }
+  } catch (e) { if (revision === HISTORY.revision) $('historyRuns').innerHTML = `<span class="badge b-bad">${e.message}</span>`; }
 }
 async function previewHistory(index) {
+  const revision = clearHistoryPreview();
+  const student = S.student;
   const term = HISTORY.terms[Number($('historyTerm').value)], row = HISTORY.runs[index];
   try {
     const j = await api(`/api/history/detail?student=${encodeURIComponent(S.student)}&table=${encodeURIComponent(term.value || '')}&id=${encodeURIComponent(row.id)}`);
+    if (revision !== HISTORY.revision || student !== S.student) return;
     HISTORY.record = j;
+    HISTORY.owner = student;
     const data = j.data || {}, points = data.pointsList || [];
     $('historyPreviewTitle').textContent = `${data.recordEndTime || row.recordEndTime || ''} · ${data.recordMileage || row.recordMileage || '—'} km`;
     $('historyJson').textContent = JSON.stringify({ ...data, pointsList: points.slice(0, 8), _points: points.length }, null, 2);
     $('historySave').disabled = !points.length;
     try { await drawAmapHistory(points); }
     catch (mapError) {
+      if (revision !== HISTORY.revision) return;
       showHistoryCanvas(points);
       $('historyPreviewTitle').textContent += ` · 离线地图（${mapError.message}）`;
     }
-  } catch (e) { $('historyJson').textContent = e.message; $('historySave').disabled = true; }
+  } catch (e) {
+    if (revision !== HISTORY.revision) return;
+    $('historyJson').textContent = e.message;
+    $('historySave').disabled = true;
+  }
 }
 async function saveHistoryPreview() {
-  if (!HISTORY.record) return;
-  try { const r = await api('/api/history/save', { student: S.student, record: HISTORY.record }); log('已保存历史记录：' + r.filename); alert('保存成功：' + r.path); }
+  if (!HISTORY.record || HISTORY.owner !== S.student || $('historySave').disabled) return;
+  try { const r = await api('/api/history/save', { student: HISTORY.owner, record: HISTORY.record }); log('已保存历史记录：' + r.filename); alert('保存成功：' + r.path); }
   catch (e) { alert('保存失败：' + e.message); }
 }
 
@@ -453,30 +508,41 @@ async function batch(kind) {
   if (kind === 'autodetect') await loadImages();
 }
 
+function readUpload(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(fr.result);
+    fr.onerror = fr.onabort = () => reject(fr.error || new Error('文件读取中断'));
+    fr.readAsDataURL(file);
+  });
+}
+
 async function uploadPicked(input) {
-  if (!S.student) { alert('请先选择学号'); return; }
+  const { student, revision } = S;
+  if (!student) { alert('请先选择学号'); return; }
   const files = [...input.files];
   input.value = '';
   for (const f of files) {
-    const data = await new Promise(res => {
-      const fr = new FileReader();
-      fr.onload = () => res(fr.result);
-      fr.readAsDataURL(f);
-    });
+    if (revision !== S.revision) break;
     try {
-      await api('/api/upload', { student: S.student, name: f.name, data, overwrite: false });
-      log(`⬆ 已添加 ${f.name}`);
-    } catch (e) {
-      if (/已存在/.test(e.message) && confirm(`${f.name} 已存在，覆盖？`)) {
-        await api('/api/upload', { student: S.student, name: f.name, data, overwrite: true });
-        log(`⬆ 已覆盖 ${f.name}`);
-      } else log(`⚠ ${f.name} 未添加：${e.message}`);
-    }
+      const data = await readUpload(f);
+      if (revision !== S.revision) break;
+      const body = { student, name: f.name, data, overwrite: false };
+      try {
+        await api('/api/upload', body);
+      } catch (err) {
+        if (revision !== S.revision) break;
+        if (!/^已存在[:：]/.test(err.message)) throw err;
+        if (!confirm(`${f.name} 已存在，覆盖？`)) continue;
+        await api('/api/upload', { ...body, overwrite: true });
+      }
+      log(`⬆ ${student} 已添加 ${f.name}`);
+    } catch (err) { log(`⚠ ${f.name} 未添加：${err.message}`); }
   }
-  await loadImages();
+  if (revision === S.revision) await loadImages();
+  else log('账号已切换，已取消剩余照片上传');
 }
 
-/* ---------------------------------------------------------------- 学号目录 */
 async function newStudent() {
   const d = prompt('新学号 / 目录名（字母数字下划线中文）：');
   if (!d) return;
@@ -489,26 +555,29 @@ async function newStudent() {
 
 async function renameStudent() {
   if (!S.student) return;
+  const { student, revision } = S;
   const d = prompt('新名称：', S.student);
   if (!d || d === S.student) return;
   try {
-    await api('/api/students', { action: 'rename', student: S.student, new_student: d });
-    log(`已改名 ${S.student} → ${d}`);
-    await selectStudent(d);
+    await api('/api/students', { action: 'rename', student, new_student: d });
+    log(`已改名 ${student} → ${d}`);
+    R.projects = [];
+    if (revision === S.revision) await selectStudent(d);
+    else await loadStudents();
   } catch (e) { alert(e.message); }
 }
 
 async function deleteStudent() {
-  if (!S.student) return;
-  if (!confirm(`删除整个目录 ${S.student}（照片与标注全部删除）？不可撤销。`)) return;
-  await api('/api/students', { action: 'delete', student: S.student });
-  log('🗑 已删除目录 ' + S.student);
-  resetControlConfig();
-  resetStatistics(null);
-  S.student = null;
-  $('title').textContent = '请选择学号';
-  $('rows').innerHTML = '';
-  await loadStudents();
+  const student = S.student;
+  if (!student || !confirm(`删除 ${student} 的配置、照片和标注？不可撤销。`)) return;
+  try {
+    await api('/api/students', { action: 'delete', student });
+    log('已删除目录 ' + student);
+    R.projects = [];
+    if (S.student !== student) return loadStudents();
+    await selectStudent(null, false);
+    $('title').textContent = $('accountLabel').textContent = '请选择学号';
+  } catch (err) { alert(err.message); }
 }
 
 function zoom(src) {
@@ -544,7 +613,7 @@ async function openEdit(name) {
     await img.decode();
   } catch (e) { log('照片加载失败：' + e.message); return; }
   if (student !== S.student) return;
-  S.edit = { name, stem, ann: JSON.parse(JSON.stringify(ann)), size };
+  S.edit = { student, name, stem, ann: JSON.parse(JSON.stringify(ann)), size };
   $('editTitle').textContent = `编辑标注 — ${name}`;
   $('editScore').value = ann.score != null ? ann.score : 1;
   $('editGate').innerHTML = '<span class="hint">点"重新计算门限"查看当前框是否达标</span>';
@@ -697,15 +766,17 @@ async function dropSourcePath() {
 }
 
 async function saveAnnotation() {
-  const e = S.edit; if (!e) return;
+  const e = S.edit; if (!e || e.student !== S.student) return;
   const ann = currentAnn();
   try {
     await api('/api/annotation',
-      { action: 'save', student: S.student, name: e.name, stem: e.stem, annotation: ann });
+      { action: 'save', student: e.student, name: e.name, stem: e.stem, annotation: ann });
+    if (e !== S.edit) return;
     log('💾 已保存标注 ' + e.stem + '.json');
     await loadImages();
-    await check(e.name, true);
+    if (e !== S.edit) return;
     const r = await check(e.name, true);
+    if (e !== S.edit) return;
     if (r.ok) log(`✅ ${e.name} 保存后预检通过`);
     else log(`❌ ${e.name} 保存后预检不通过：${(r.errors || [])[0]}`);
     closeEdit();
@@ -825,7 +896,7 @@ async function loadRunOptions() {
 /* 定时任务：列表 + 修改。
    学号固定取左侧学号栏的选中项：切换学号 → 表单/列表一起切换，列表只显示该学号的任务。
    SCH.editing 非空时，上方表单进入“修改”模式。 */
-const SCH = { items: [], editing: null, tz: null, photos: [] };
+const SCH = { revision: 0, items: [], editing: null, tz: null, photos: [] };
 
 /* 左栏选中学号对应的账号项目；schedules 的 options.project 由它生成。 */
 function scheduleProject() {
@@ -854,7 +925,6 @@ function renderScheduleStudent() {
     hint.textContent = `账号项目：${p.path}`;
     hint.style.color = '';
   }
-  $('schSave').disabled = !p;
   return p;
 }
 
@@ -875,13 +945,19 @@ function renderScheduleTz() {
 }
 
 async function loadSchedules() {
+  const revision = ++SCH.revision;
+  $('schSave').disabled = true;
   try {
     if (!R.projects.length) await loadRunOptions();
+    if (revision !== SCH.revision) return;
     renderScheduleStudent();
     await fillScheduleFolders();
-    await loadSchedulePhotos();
+    if (revision !== SCH.revision) return;
+    await loadSchedulePhotos(revision);
+    if (revision !== SCH.revision) return;
     renderScheduleDetectOptions();
     const j = await api('/api/schedules');
+    if (revision !== SCH.revision) return;
     SCH.tz = j.time_zone || null;
     const all = j.schedules || [];
     SCH.items = S.student ? all.filter(s => (s.options || {}).student === S.student) : [];
@@ -896,21 +972,28 @@ async function loadSchedules() {
     } else {
       updateScheduleFormMode();
     }
-  } catch (e) { log('读取定时任务失败：' + e.message); }
+    if (revision === SCH.revision) $('schSave').disabled = !scheduleProject();
+  } catch (e) {
+    if (revision !== SCH.revision) return;
+    $('scheduleList').textContent = '读取定时任务失败：' + e.message;
+    log($('scheduleList').textContent);
+  }
 }
 
 /* 人脸素材只取当前学号的（每次进入/切换都重读，避免沿用「运行控制」页的旧缓存）。 */
-async function loadSchedulePhotos() {
+async function loadSchedulePhotos(revision = SCH.revision) {
   SCH.photos = [];
   if (S.student) {
     try {
       const j = await api('/api/images?student=' + encodeURIComponent(S.student));
+      if (revision !== SCH.revision) return;
       SCH.photos = (j.images || []).map(im => ({
         student: S.student, name: im.name, stem: im.stem,
         ann: (im.annotation || {}).state !== 'missing',
       }));
     } catch (e) { log('读取该学号人脸素材失败：' + e.message); }
   }
+  if (revision !== SCH.revision) return;
   $('schPhoto').innerHTML = '<option value="">（不使用人脸）</option>' +
     SCH.photos.map((x, i) => `<option value="${i}">${x.name}${x.ann ? '' : ' · 无 JSON'}</option>`).join('');
 }
@@ -992,7 +1075,7 @@ function renderScheduleList() {
       <div class="run-description"><div><b>${stu}</b>${label}</div>
         <div class="meta">${dayLabel} ${timeLabel} · 下次 ${next}${retry} · 上次 ${last}${skipped}</div>
         <div class="meta">${o.mode === 'dry' ? '离线演练' : '真实运行'} · ${o.task_folder || '?'}/${grpLabel}${lastPick}${o.face_photo ? ' · 人脸 ' + o.face_photo : ''}</div>
-        ${s.last_error ? `<div class="detail" style="color:#ff8a8a">${s.last_error}</div>` : ''}</div>
+        ${s.last_error ? `<div class="detail" style="color:#ff8a8a">${escHtml(s.last_error)}</div>` : ''}</div>
       <div class="run-actions">
         <button onclick="editSchedule('${s.id}')">修改</button>
         <button onclick="toggleSchedule('${s.id}',${!s.enabled})">${s.enabled ? '停用' : '启用'}</button>
@@ -1013,6 +1096,7 @@ function updateScheduleFormMode() {
 
 /* 把某条已保存任务的配置回填到表单（目录/表/人脸逐级异步加载后再选中）。 */
 async function applyScheduleForm(item) {
+  const revision = SCH.revision;
   const o = item.options || {};
   $('schName').value = (item.name && item.name !== (o.student || '')) ? item.name : '';
   const tod = String(item.time_of_day || '07:00-08:00').trim();
@@ -1029,9 +1113,11 @@ async function applyScheduleForm(item) {
   }
   $('schMode').value = o.mode === 'real' ? 'real' : 'dry';
   await fillScheduleFolders();
+  if (revision !== SCH.revision) return;
   if (o.task_folder && [...$('schFolder').options].some(x => x.value === o.task_folder)) {
     $('schFolder').value = o.task_folder;
     await fillScheduleTasks();
+    if (revision !== SCH.revision) return;
   }
   const targetGroup = o.task_group || o.task_file;
   $('schTask').value = ['male', 'female'].includes(targetGroup) ? targetGroup : '';
@@ -1089,6 +1175,8 @@ function renderScheduleDetectOptions() {
   $('schDetect').innerHTML = `<option value="${p.student}/${p.stem}.json">${p.stem}.json${p.ann ? '' : '（不存在）'}</option>`;
 }
 async function saveSchedule() {
+  if ($('schSave').disabled) return;
+  const revision = SCH.revision;
   if (!S.student) { alert('请先选择学号'); return; }
   const p = scheduleProject();
   if (!p) { alert(`学号 ${S.student} 没有账号项目（缺 config.ini），无法创建定时任务`); return; }
@@ -1116,21 +1204,29 @@ async function saveSchedule() {
     return;
   }
   const time_of_day = (tStart === tEnd) ? tStart : `${tStart}-${tEnd}`;
+  $('schSave').disabled = true;
   try {
     if (SCH.editing) {
       await api('/api/schedules', { action: 'update', id: SCH.editing,
         name, time_of_day, days_of_week, options });
+      if (revision !== SCH.revision) return;
       log('已保存定时任务修改：' + name);
       SCH.editing = null;
     } else {
       await api('/api/schedules', { action: 'create', name, time_of_day, days_of_week, options });
+      if (revision !== SCH.revision) return;
       log('已保存定时任务');
       $('schName').value = '';   // 新建成功后清空名称，避免下一条沿用
       setSelectedScheduleDays([1, 2, 3, 4, 5, 6, 7]);
     }
     updateScheduleFormMode();
     await loadSchedules();
-  } catch (e) { alert('保存定时任务失败：' + e.message); }
+  } catch (e) {
+    if (revision === SCH.revision) {
+      $('schSave').disabled = false;
+      alert('保存定时任务失败：' + e.message);
+    }
+  }
 }
 
 /* 旧入口保留，等价于 saveSchedule（新建/修改共用同一套表单） */
@@ -1144,18 +1240,30 @@ async function toggleSchedule(id, enabled) {
 async function deleteSchedule(id) {
   if (!confirm('删除这个定时任务？')) return;
   if (SCH.editing === id) SCH.editing = null;
-  await api('/api/schedules', { action: 'delete', id });
+  try { await api('/api/schedules', { action: 'delete', id }); }
+  catch (e) { alert(e.message); }
   await loadSchedules();
 }
 
 async function runScheduleNow(id) {
-  const r = await api('/api/schedules', { action: 'run_now', id });
+  let r;
+  try { r = await api('/api/schedules', { action: 'run_now', id }); }
+  catch (e) { alert(e.message); return; }
+  if (r.warning) alert(r.warning);
   R.cur = r.id; R.since = 0;
   $('rLog').textContent = '';
   switchTab('run');
-  await loadRuns();
-  setOutputTitle(r.id);
+  await monitorStartedRun(r.id);
+}
+
+async function monitorStartedRun(id) {
   startPolling();
+  try {
+    await loadRuns();
+    if (R.cur === id) setOutputTitle(id);
+  } catch (e) {
+    log(`运行 ${id} 已启动，列表刷新失败，请勿重复启动：${e.message}`);
+  }
 }
 
 /* 选项目 → 带出它的配置与自己的 tasks_* 目录 */
@@ -1291,12 +1399,11 @@ async function startRun() {
   try {
     const r = await api('/api/runs', { action: 'start', ...o });
     log('▶ 已启动 ' + r.id + (r.note ? '（' + r.note + '）' : ''));
+    if (r.warning) alert(r.warning);
     R.cur = r.id; R.since = 0;
     $('rLog').textContent = '';
     $('rOutTitle').textContent = '（' + r.id + '）';
-    await loadRuns();
-    setOutputTitle(r.id);
-    startPolling();
+    await monitorStartedRun(r.id);
   } catch (e) { alert('启动失败：' + e.message); }
 }
 
@@ -1406,10 +1513,6 @@ async function loadRuns() {
   const offset = j.time_zone?.offset_minutes;
   R.timeZoneOffset = Number.isInteger(offset) ? offset : null;
   renderRunList();
-  if (R.cur) {
-    const cur = R.runs.find(r => r.id === R.cur);
-    if (cur && cur.status !== 'running') stopPolling();
-  }
 }
 
 function statusLabel(r) {
@@ -1434,9 +1537,17 @@ function viewRun(id) {
 }
 
 async function pollRun(reset) {
-  if (!R.cur) return;
+  const id = R.cur, since = R.since;
+  if (!id || (!reset && R.pending === id)) return;
+  const ticket = Symbol();
+  R.ticket = ticket;
+  R.pending = id;
   try {
-    const j = await api(`/api/run?id=${R.cur}&since=${R.since}`);
+    const j = await api(`/api/run?id=${id}&since=${since}`);
+    if (R.cur !== id || R.ticket !== ticket) return;
+    if (j.since > since) log(`运行 ${id} 的前 ${j.since - since} 行日志已滚动清理`);
+    if (j.warning && R.warning !== id) { log(j.warning); R.warning = id; }
+    R.since = j.total_lines;
     if (j.lines && j.lines.length) {
       const el = $('rLog');
       const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 30;
@@ -1448,15 +1559,19 @@ async function pollRun(reset) {
         d.textContent = line;
         el.appendChild(d);
       }
-      R.since = j.total_lines;
+      while (el.childElementCount > 3000) el.firstElementChild.remove();
       if (atBottom) el.scrollTop = el.scrollHeight;
     }
     if (j.status !== 'running') {
       stopPolling();
       await loadRuns();
-      log(`运行 ${R.cur} 结束：${statusLabel(j)}` + (j.returncode !== null ? `（退出码 ${j.returncode}）` : ''));
+      log(`运行 ${id} 结束：${statusLabel(j)}` + (j.returncode !== null ? `（退出码 ${j.returncode}）` : ''));
     }
-  } catch (e) { stopPolling(); log('读取运行输出失败：' + e.message); }
+  } catch (e) {
+    if (R.cur === id && R.ticket === ticket) { stopPolling(); log('读取运行输出失败：' + e.message); }
+  } finally {
+    if (R.ticket === ticket) R.pending = null;
+  }
 }
 
 function startPolling() { stopPolling(); R.timer = setInterval(() => pollRun(), 1200); }
@@ -1976,6 +2091,7 @@ async function getEffectiveAmapKey() {
 }
 
 async function renderMapPolyline(host, pathsData, purpose) {
+  const revision = HISTORY.revision;
   const provider = MAP_SYSTEM.config.provider || 'amap';
   const mapType = MAP_SYSTEM.config.map_type || 'normal';
   host.hidden = false;
@@ -1992,6 +2108,7 @@ async function renderMapPolyline(host, pathsData, purpose) {
   if (provider === 'amap') {
     const effectiveKey = await getEffectiveAmapKey();
     const AMap = await loadAmap(effectiveKey, MAP_SYSTEM.config.amap_security_code);
+    if (purpose === 'history' && revision !== HISTORY.revision) return;
     let map = MAP_SYSTEM.instances[purpose];
 
     // 配置高德图层与样式
@@ -2030,6 +2147,7 @@ async function renderMapPolyline(host, pathsData, purpose) {
 
   if (provider === 'baidu') {
     const BMap = await loadBaiduMap(MAP_SYSTEM.config.baidu_ak);
+    if (purpose === 'history' && revision !== HISTORY.revision) return;
     host.innerHTML = '';
     const map = new BMap.Map(host);
     map.enableScrollWheelZoom(true);
@@ -2068,6 +2186,7 @@ async function renderMapPolyline(host, pathsData, purpose) {
 
   if (provider === 'tencent') {
     const TMap = await loadTencentMap(MAP_SYSTEM.config.tencent_key);
+    if (purpose === 'history' && revision !== HISTORY.revision) return;
     host.innerHTML = '';
     const firstPt = pathsData[0]?.coords[0] || [116.3538, 39.9604];
     const center = new TMap.LatLng(Number(firstPt[1]), Number(firstPt[0]));
@@ -2105,6 +2224,7 @@ async function renderMapPolyline(host, pathsData, purpose) {
 
   if (provider === 'osm') {
     const L = await loadLeaflet();
+    if (purpose === 'history' && revision !== HISTORY.revision) return;
     if (MAP_SYSTEM.instances[purpose] && MAP_SYSTEM.instances[purpose].remove) {
       MAP_SYSTEM.instances[purpose].remove();
     }
@@ -2178,7 +2298,7 @@ function showHistoryCanvas(points) {
   $('historyCanvas').hidden = false;
   const coords = points.map(p => String(p.point || '').split(',').map(Number))
     .filter(p => Number.isFinite(p[0]) && Number.isFinite(p[1]));
-  drawRoute([], coords);
+  drawRoute([], coords, $('historyCanvas'));
 }
 
 function showRouteCanvas() {
@@ -2357,8 +2477,7 @@ async function previewRoute() {
   }
 }
 
-function drawRoute(ref, send) {
-  const c = $('routeCanvas');
+function drawRoute(ref, send, c = $('routeCanvas')) {
   const ctx = c.getContext('2d');
   const w = c.width, h = c.height;
   ctx.clearRect(0, 0, w, h);

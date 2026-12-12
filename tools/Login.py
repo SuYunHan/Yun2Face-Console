@@ -22,6 +22,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 import yun_http
+from config_store import update_section
 import requests
 from yun_http import (
     BusinessException,
@@ -36,11 +37,6 @@ try:  # 作为包导入时
     from .getUrl_Id import getschool_Url_Id, DEFAULT_CONF
 except ImportError:  # 在 tools/ 目录下直接运行时
     from getUrl_Id import getschool_Url_Id, DEFAULT_CONF
-
-
-def _write_conf(conf, path):
-    with open(path, 'w', encoding='utf-8') as f:
-        conf.write(f)
 
 
 class Login():
@@ -65,11 +61,11 @@ class Login():
             conf.add_section('Login')
             conf.set('Login', 'username', '')
             conf.set('Login', 'password', '')
-            _write_conf(conf, path)
+            update_section(path, "Login", {"username": "", "password": ""})
 
         if 'school_id' not in conf['Yun']:
             conf.set('Yun', 'school_id', '100')
-            _write_conf(conf, path)
+            update_section(path, "Yun", {"school_id": "100"})
 
         # 读取ini配置（密码只在内存中使用，不打印）
         username = conf.get('Login', 'username') or input('未找到用户名，请输入用户名：')
@@ -98,7 +94,7 @@ class Login():
         if url and scId:
             conf.set('Yun', 'school_host', url)
             conf.set('Yun', 'school_id', str(scId))
-            _write_conf(conf, path)
+            update_section(path, "Yun", {"school_id": scId, "school_host": url, "school_name": schoolName})
         else:
             fallback_host = conf.get('Yun', 'school_host', fallback='')
             fallback_id = conf.get('Yun', 'school_id', fallback='')
@@ -117,10 +113,10 @@ class Login():
 
         if username != conf.get('Login', 'username'):
             conf.set('Login', 'username', username)
-            _write_conf(conf, path)
+            update_section(path, "Login", {"username": username})
         if password != conf.get('Login', 'password'):
             conf.set('Login', 'password', password)
-            _write_conf(conf, path)
+            update_section(path, "Login", {"password": password})
 
         # 如果部分配置为空则随机生成
         if iniDeviceId != '':
@@ -128,7 +124,7 @@ class Login():
         else:
             DeviceId = str(random.randint(1000000000000000, 9999999999999999))
             conf.set('User', 'device_id', DeviceId)
-            _write_conf(conf, path)
+            update_section(path, "User", {"device_id": DeviceId})
         uuid = iniuuid if iniuuid != '' else DeviceId
 
         if iniDeviceName != '':

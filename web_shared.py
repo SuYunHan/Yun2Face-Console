@@ -16,6 +16,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+from config_store import edit_config, existing_key, file_lock
+from task_storage import atomic_json
 import yun_route  # 轨迹合成引擎（deform）
 
 CONFIG_PATH = os.path.join(BASE_DIR, "config.ini")
@@ -96,9 +98,7 @@ def _rel(path: str, base_dir: str = BASE_DIR) -> str:
 
 
 def _dump_json(path: str, obj: Any) -> str:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=2)
+    atomic_json(path, obj)
     return path
 
 
@@ -280,20 +280,18 @@ def read_config_masked(config_path: str = CONFIG_PATH) -> dict:
 
 
 def save_config(payload: dict, config_path: str = CONFIG_PATH) -> None:
-    cp = configparser.ConfigParser()
-    cp.read(config_path, encoding="utf-8")   # 先读原值，__KEEP__ 直接跳过
-    for sec, kv in (payload or {}).items():
-        sec = str(sec).strip()
-        if not sec or sec.lower() == "DEFAULT":
-            continue
-        if not cp.has_section(sec):
-            cp.add_section(sec)
-        for k, v in kv.items():
-            if v in (KEEP, MASK):   # 纵深防御：掩码占位串永远不许落盘
+    with edit_config(config_path) as cp:
+        for sec, kv in (payload or {}).items():
+            sec = str(sec).strip()
+            if not sec or sec.lower() == "default":
                 continue
-            cp[sec][str(k).strip()] = "" if v is None else str(v)
-    with open(config_path, "w", encoding="utf-8") as f:
-        cp.write(f)   # 已验证 config.ini 无注释，重写无损
+            if not cp.has_section(sec):
+                cp.add_section(sec)
+            for k, v in kv.items():
+                if v in (KEEP, MASK):   # 纵深防御：掩码占位串永远不许落盘
+                    continue
+                cp[sec][existing_key(cp, sec, str(k).strip())] = "" if v is None else str(v)
+
 
 
 # ------------------------------------------------------------------ 地图配置管理
@@ -318,10 +316,11 @@ def get_map_config(base_dir: str = BASE_DIR) -> Dict[str, Any]:
         try:
             with open(cfg_file, "r", encoding="utf-8") as fh:
                 loaded = json.load(fh)
-                if isinstance(loaded, dict):
-                    cfg.update(loaded)
-        except Exception:
-            pass
+                if not isinstance(loaded, dict):
+                    raise ValueError("地图配置不是 JSON 对象")
+                cfg.update(loaded)
+        except ValueError as exc:
+            raise ValueError("地图配置损坏，请先恢复 map_config.json") from exc
 
     # 若尚未配置 amap_key，自动继承原有 config.ini [User] map_key
     if not cfg.get("amap_key"):
@@ -341,17 +340,17 @@ def get_map_config(base_dir: str = BASE_DIR) -> Dict[str, Any]:
 
 def save_map_config(payload: Dict[str, Any], base_dir: str = BASE_DIR) -> Dict[str, Any]:
     """持久化保存地图配置到 map_config.json。"""
-    cfg = get_map_config(base_dir)
-    cfg.pop("inherited_from_ini", None)
-    allowed_keys = {
-        "provider", "map_type", "amap_key", "amap_security_code",
-        "baidu_ak", "tencent_key", "osm_tile_url", "fallback_canvas",
-    }
-    for k in allowed_keys:
-        if k in payload:
-            cfg[k] = payload[k]
     cfg_file = os.path.join(base_dir, MAP_CONFIG_FILE)
-    with open(cfg_file, "w", encoding="utf-8") as fh:
-        json.dump(cfg, fh, ensure_ascii=False, indent=2)
+    with file_lock(cfg_file):
+        cfg = get_map_config(base_dir)
+        cfg.pop("inherited_from_ini", None)
+        allowed_keys = {
+            "provider", "map_type", "amap_key", "amap_security_code",
+            "baidu_ak", "tencent_key", "osm_tile_url", "fallback_canvas",
+        }
+        for k in allowed_keys:
+            if k in payload:
+                cfg[k] = payload[k]
+        atomic_json(cfg_file, cfg)
     return cfg
 

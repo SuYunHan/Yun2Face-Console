@@ -78,8 +78,12 @@ def test_schedule_mutation_and_persistence_share_one_lock(schedule_store, monkey
     lock = getattr(web_app, "SCHEDULE_LOCK", None)
     assert lock is not None, "所有定时任务状态必须由统一的 SCHEDULE_LOCK 保护"
     lock_states = []
-    monkeypatch.setattr(web_app, "_persist_schedules",
-                        lambda: lock_states.append(lock._is_owned()))
+    def observe_save(snapshot):
+        lock_states.append(lock._is_owned())
+        assert len(snapshot) == 1
+        assert not web_app.SCHEDULES, "保存成功前不应发布新任务"
+
+    monkeypatch.setattr(web_app, "_persist_schedules", observe_save)
 
     _create_schedule()
 

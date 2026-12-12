@@ -1,4 +1,5 @@
 """Local task file publication. No Flask or account configuration dependencies."""
+import json
 import os
 import re
 import stat
@@ -57,6 +58,11 @@ def publish(staging, path, *, overwrite: bool):
 def atomic_write(path, payload: bytes) -> None:
     with staged_file(Path(path).parent, payload) as staging:
         publish(staging, path, overwrite=True)
+
+
+def atomic_json(path, record):
+    data = json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False)
+    atomic_write(path, data.encode("utf-8"))
 
 
 def next_history_filename(root: str) -> str:

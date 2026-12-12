@@ -40,9 +40,10 @@ sed -i "s#^User=.*#User=$RUN_USER#" "$SERVICE_DST"
 sed -i "s#^Group=.*#Group=$RUN_GROUP#" "$SERVICE_DST"
 
 if id "$RUN_USER" >/dev/null 2>&1; then
-  chown -R "$RUN_USER:$RUN_GROUP" "$PROJECT_ROOT/students_cofig" \
-    "$PROJECT_ROOT/sutdents_face" "$PROJECT_ROOT/students_face_json" \
-    "$PROJECT_ROOT/web_data" 2>/dev/null || true
+  for dir in students_cofig sutdents_face students_face_json web_data tasks_fch out; do
+    install -d -o "$RUN_USER" -g "$RUN_GROUP" "$PROJECT_ROOT/$dir"
+    chown -R "$RUN_USER:$RUN_GROUP" "$PROJECT_ROOT/$dir"
+  done
 fi
 
 systemctl daemon-reload

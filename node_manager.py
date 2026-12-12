@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import concurrent.futures
 import configparser
+from config_store import update_section
+from task_storage import atomic_json
 import copy
 import json
 import os
@@ -79,16 +81,6 @@ def is_http_405_error(exc_or_msg: Any) -> bool:
     return "HTTP 405" in text or "405 Not Allowed" in text
 
 
-def _atomic_write_json(path: str, payload: Dict[str, Any]) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
-
-
 def _normalize_store(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         return _default_store()
@@ -141,15 +133,22 @@ def load_nodes_store(nodes_file: str) -> Dict[str, Any]:
         try:
             with open(nodes_file, "r", encoding="utf-8") as fh:
                 raw = json.load(fh)
-        except Exception:  # noqa: BLE001
-            return _default_store()
-        return _normalize_store(raw)
+        except ValueError as exc:
+            raise ValueError("节点配置损坏，请先恢复 nodes.json") from exc
+        if not isinstance(raw, dict) or not isinstance(raw.get("nodes"), list):
+            raise ValueError("节点配置格式错误，请先恢复 nodes.json")
+        store = _normalize_store(raw)
+        ids = [n.get("id") if isinstance(n, dict) else None for n in raw["nodes"]]
+        if (not all(isinstance(n, str) and n for n in ids) or len(set(ids)) != len(ids)
+                or not set(ids).issubset({n["id"] for n in store["nodes"]})):
+            raise ValueError("节点配置包含无效或重复条目，未覆盖原文件")
+        return store
 
 
 def save_nodes_store(nodes_file: str, store: Dict[str, Any]) -> Dict[str, Any]:
     with NODES_LOCK:
         clean = _normalize_store(store)
-        _atomic_write_json(nodes_file, clean)
+        atomic_json(nodes_file, clean)
         return clean
 
 
@@ -172,18 +171,7 @@ def write_account_proxy(config_path: str, proxy_value: str) -> str:
     if not os.path.isfile(resolved):
         raise FileNotFoundError(f"配置文件不存在: {resolved}")
     norm = normalize_proxy(proxy_value)
-    cp = configparser.ConfigParser()
-    cp.optionxform = str  # type: ignore[assignment]
-    cp.read(resolved, encoding="utf-8")
-    if not cp.has_section("Yun"):
-        cp.add_section("Yun")
-    cp.set("Yun", "proxy", norm)
-    tmp = resolved + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        cp.write(fh)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, resolved)
+    update_section(resolved, "Yun", {"proxy": norm})
     return norm
 
 
