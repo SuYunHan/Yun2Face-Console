@@ -35,6 +35,7 @@ import core  # noqa: E402
 import face_check  # noqa: E402
 import node_manager  # noqa: E402
 import task_tools  # noqa: E402
+from task_storage import TASK_LOCK, next_history_filename  # noqa: E402,F401
 import web_shared as route_web  # noqa: E402
 from account_context import AccountContext  # noqa: E402
 from yun_http import mask_proxy_url  # noqa: E402
@@ -1901,17 +1902,6 @@ def history_filename(record: dict) -> str:
     return f"history_{rid}.json"
 
 
-def next_history_filename(root: str) -> str:
-    """返回共享任务目录中下一个 tasklist_N.json 文件名。"""
-    highest = -1
-    if os.path.isdir(root):
-        for name in os.listdir(root):
-            match = re.fullmatch(r"tasklist_(\d+)\.json", name, re.IGNORECASE)
-            if match:
-                highest = max(highest, int(match.group(1)))
-    return f"tasklist_{highest + 1}.json"
-
-
 def history_save_path(root: str, filename: str):
     filename = _safe_name(filename, TASK_RE)
     path = os.path.abspath(os.path.join(root, filename))
@@ -1963,15 +1953,8 @@ def history_detail(student: str, table_name: str, record_id: str) -> dict:
 
 
 def save_history_record(student: str, record: dict, filename: str = "") -> dict:
-    data = record.get("data") or {}
-    if not isinstance(data.get("pointsList"), list) or not data.get("pointsList"):
-        raise ValueError("历史记录缺少 pointsList，不能保存为任务 JSON")
-    filename = next_history_filename(CFG["tasks"])
-    path = history_save_path(CFG["tasks"], filename)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        raise ValueError(f"文件已存在：{path.name}")
-    path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    path = task_tools.save_history_task(CFG["tasks"], record)
+    data = record["data"]
     return {"path": str(path), "filename": path.name,
             "points": len(data["pointsList"]), "mileage": data.get("recordMileage")}
 
@@ -2739,8 +2722,22 @@ def api_post_photo():
 @app.post("/api/task")
 def api_post_task():
     body = _request_json()
+    try:
+        with TASK_LOCK:
+            return _task_action(body)
+    except FileExistsError as exc:
+        return _err(f"已存在: {os.path.basename(exc.filename)}" if exc.filename else str(exc))
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        return _err(f"任务文件操作失败：{exc}", 500)
+
+
+def _task_action(body):
     act = body.get("action")
     name = body.get("name", "")
+    if not isinstance(name, str):
+        return _err("任务表名称必须是字符串")
     p = task_path(name)
     if act == "set_group":
         summary = task_tools.set_task_group(p, str(body.get("group") or ""))
@@ -2750,39 +2747,20 @@ def api_post_task():
     if act == "validate":
         return jsonify({"ok": True, **task_tools.validate_task(
             p, split_count=CFG["split_count"], strides_m=CFG["strides"])})
-    if act == "copy":
-        new_name = body.get("new_name") or TASK_RE.sub("", name)
-        if not str(new_name).lower().endswith(".json"):
-            new_name = str(new_name) + ".json"
-        dst = task_path(str(new_name))
-        if os.path.exists(dst):
-            return _err(f"已存在: {new_name}")
-        import shutil as _sh
-        _sh.copy2(p, dst)
-        gmap = task_tools.load_task_groups_map()
-        if os.path.basename(p) in gmap:
-            gmap[os.path.basename(dst)] = gmap[os.path.basename(p)]
-            task_tools.save_task_groups_map(gmap)
-        return jsonify({"ok": True, "path": dst,
-                           "summary": task_tools.task_summary(dst)})
-    if act == "rename":
-        new_name = body.get("new_name", "")
+    if act in ("copy", "rename"):
+        new_name = str(body.get("new_name") or "").strip()
+        if not new_name:
+            return _err("需要 new_name（新任务表文件名）")
+        if act == "copy" and not new_name.lower().endswith(".json"):
+            new_name += ".json"
         dst = task_path(new_name)
-        if os.path.exists(dst):
-            return _err(f"已存在: {new_name}")
-        os.rename(p, dst)
-        gmap = task_tools.load_task_groups_map()
-        if os.path.basename(p) in gmap:
-            gmap[os.path.basename(dst)] = gmap.pop(os.path.basename(p))
-            task_tools.save_task_groups_map(gmap)
-        return jsonify({"ok": True, "path": dst})
+        summary = task_tools.edit_task_file(act, p, dst)
+        if act == "copy":
+            return jsonify(ok=True, path=dst, summary=summary)
+        return jsonify(ok=True, path=dst)
     if act == "delete":
-        os.remove(p)
-        gmap = task_tools.load_task_groups_map()
-        if os.path.basename(p) in gmap:
-            gmap.pop(os.path.basename(p), None)
-            task_tools.save_task_groups_map(gmap)
-        return jsonify({"ok": True, "removed": p})
+        task_tools.edit_task_file(act, p)
+        return jsonify(ok=True, removed=p)
     if act == "generate":
         # 由源表派生新表：配速缩放 + 坐标漂移 + 里程重算
         new_name = body.get("new_name") or ""
@@ -2830,24 +2808,20 @@ def api_post_task():
             "validation": task_tools.validate_task(dst, split_count=CFG["split_count"], strides_m=CFG["strides"])
         })
     if act == "upload":
-        data_url = body.get("data", "")
-        if "," in data_url and data_url.strip().startswith("data:"):
-            data_url = data_url.split(",", 1)[1]
-        raw = base64.b64decode(data_url)
+        data_url = body.get("data")
+        if not isinstance(data_url, str):
+            return _err("需要 Base64 字符串")
+        if data_url.startswith("data:"):
+            header, _, data_url = data_url.partition(",")
+            if not header.lower().endswith(";base64"):
+                return _err("需要 Base64 格式的任务文件")
         try:
-            obj = json.loads(raw.decode("utf-8"))
-            if not isinstance(obj.get("data", {}).get("pointsList"), list):
-                return _err("不是任务表：缺少 data.pointsList")
-        except Exception as exc:  # noqa: BLE001
-            return _err(f"不是合法 JSON: {exc}")
-        fname = _safe_name(body.get("name", ""), TASK_RE)
-        dst = task_path(fname)
-        if os.path.exists(dst) and not body.get("overwrite"):
-            return _err(f"已存在: {fname}")
-        with open(dst, "wb") as fh:
-            fh.write(raw)
-        return jsonify({"ok": True, "path": dst,
-                           "summary": task_tools.task_summary(dst)})
+            raw = base64.b64decode(data_url, validate=True)
+            obj = json.loads(raw.decode("utf-8-sig"))
+        except ValueError as exc:
+            return _err(f"不是合法的 Base64 或 JSON: {exc}")
+        summary = task_tools.import_task(p, obj, overwrite=body.get("overwrite") is True)
+        return jsonify(ok=True, path=p, summary=summary)
     if act == "to_project":
         # 复制到项目打表目录，供 main.py -t 直接使用
         dst_dir = CFG.get("project_tasks") or ""

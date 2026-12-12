@@ -31,7 +31,12 @@ import json
 import math
 import os
 import random
+from contextlib import contextmanager
+from pathlib import Path
+
 from typing import Any, Dict, List, Optional, Tuple
+
+from task_storage import TASK_LOCK, append_history, atomic_write, move_exclusive, publish, staged_file
 
 EARTH_RADIUS = 6371000.0
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -73,36 +78,67 @@ def task_group_label(group: Any) -> str:
     return "未分组"
 
 
-def load_task_groups_map(groups_file: Optional[str] = None) -> Dict[str, str]:
-    """读取持久化的任务表分组映射（文件名 → 'male' | 'female'）。"""
-    target = groups_file or TASK_GROUPS_FILE
-    if not os.path.isfile(target):
-        return {}
+def load_task_groups_map(groups_file: Optional[str] = None, *, strict=False) -> Dict[str, str]:
+    """Read-only listings tolerate a broken sidecar; mutations must not discard it."""
+    target = Path(groups_file or TASK_GROUPS_FILE)
     try:
-        with open(target, "r", encoding="utf-8") as fh:
-            raw = json.load(fh)
+        with TASK_LOCK:
+            raw = json.loads(target.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
-            return {}
-        out: Dict[str, str] = {}
-        for k, v in raw.items():
-            g = normalize_task_group(v)
-            if g:
-                out[str(k)] = g
+            raise ValueError("需要 JSON 对象")
+        out = {}
+        for key, value in raw.items():
+            group = normalize_task_group(value)
+            if group:
+                out[key] = group
+            elif strict:
+                raise ValueError(f"{key} 的组别无效")
         return out
-    except Exception:
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"分组映射读取失败，未修改文件：{exc}") from exc
+        return {}
+
+
+def _json_bytes(obj) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
 
 
 def save_task_groups_map(mapping: Dict[str, str], groups_file: Optional[str] = None) -> None:
-    """持久化保存任务表分组映射。"""
     target = groups_file or TASK_GROUPS_FILE
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    clean = {str(k): normalize_task_group(v) for k, v in (mapping or {}).items()
+    clean = {str(k): normalize_task_group(v) for k, v in mapping.items()
              if normalize_task_group(v)}
-    tmp = target + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(clean, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, target)
+    atomic_write(target, _json_bytes(clean))
+
+
+@contextmanager
+def _publish_groups(previous, updated, groups_file=None):
+    """Caller holds TASK_LOCK. Restore the exact sidecar if file publication fails."""
+    if previous == updated:
+        yield
+        return
+    target = Path(groups_file or TASK_GROUPS_FILE)
+    backup = target.read_bytes() if target.exists() else None
+    save_task_groups_map(updated, groups_file)
+    try:
+        yield
+    except Exception:
+        try:
+            if backup is None:
+                target.unlink(missing_ok=True)
+            else:
+                atomic_write(target, backup)
+        except OSError as exc:
+            raise OSError(f"分组映射回滚失败，请检查 {target.name}：{exc}") from exc
+        raise
+
+
+def _write_grouped_task(path, payload, previous, groups, *, overwrite, groups_file=None):
+    with staged_file(Path(path).parent, payload) as staging:
+        with _publish_groups(previous, groups, groups_file):
+            publish(staging, path, overwrite=overwrite)
 
 
 def get_task_group(
@@ -144,40 +180,30 @@ def infer_task_group(
     return get_task_group(d=d, filename=filename, groups_map=groups_map, default=default)
 
 
+def _update_group(record, groups, name, group):
+    record.pop("group", None)
+    if group:
+        record["data"]["group"] = groups[name] = group
+    else:
+        record["data"].pop("group", None)
+        groups.pop(name, None)
+
+
 def set_task_group(path: str, group: str, groups_file: Optional[str] = None) -> Dict[str, Any]:
-    """手动设置指定任务表的组别（'male' 男组 / 'female' 女组 / '' 未分组）。"""
     raw_grp = str(group or "").strip()
-    norm = normalize_task_group(raw_grp) if raw_grp else ""
+    norm = normalize_task_group(raw_grp)
     if raw_grp and not norm:
         raise ValueError(f"非法任务表组别: {group!r}（仅支持 male/男组、female/女组 或留空取消分组）")
     fname = os.path.basename(path)
-    gmap = load_task_groups_map(groups_file)
-    if norm:
-        gmap[fname] = norm
-    else:
-        gmap.pop(fname, None)
-    save_task_groups_map(gmap, groups_file)
-    if os.path.isfile(path):
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                raw = json.load(fh)
-            if isinstance(raw, dict):
-                target_dict = raw.get("data") if isinstance(raw.get("data"), dict) else raw
-                if norm:
-                    target_dict["group"] = norm
-                else:
-                    target_dict.pop("group", None)
-                tmp = path + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as fh:
-                    json.dump(raw, fh, ensure_ascii=False, indent=2)
-                os.replace(tmp, path)
-        except Exception:
-            pass
-    return {
-        "file": fname,
-        "group": norm,
-        "group_label": task_group_label(norm),
-    }
+    with TASK_LOCK:
+        record = load_task(path)
+        previous = load_task_groups_map(groups_file, strict=True)
+        groups = previous.copy()
+        _update_group(record, groups, fname, norm)
+        payload = _json_bytes(record)
+        _write_grouped_task(path, payload, previous, groups, overwrite=True, groups_file=groups_file)
+    return {"file": fname, "group": norm, "group_label": task_group_label(norm)}
+
 
 
 # ---------------------------------------------------------------- 基础
@@ -217,15 +243,19 @@ def task_summary(path: str, groups_file: Optional[str] = None,
                  groups_map: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """列表用摘要（不做重校验，快）。"""
     d = load_task(path)
+    gmap = groups_map if groups_map is not None else load_task_groups_map(groups_file)
+    return _summary(d, path, os.path.getsize(path), gmap)
+
+
+def _summary(d, path, size, groups):
     data = d["data"]
     pts = data["pointsList"]
     fname = os.path.basename(path)
-    gmap = groups_map if groups_map is not None else load_task_groups_map(groups_file)
-    group = get_task_group(d, filename=fname, groups_map=gmap)
+    group = get_task_group(d, filename=fname, groups_map=groups)
     out = {
         "file": fname,
         "path": path,
-        "bytes": os.path.getsize(path),
+        "bytes": size,
         "points": len(pts),
         "mileage": data.get("recordMileage"),
         "duration": data.get("duration"),
@@ -241,10 +271,121 @@ def task_summary(path: str, groups_file: Optional[str] = None,
         "group": group,
         "group_label": task_group_label(group),
     }
-    if out["duration"] and out["mileage"]:
+    if out["duration"] and out["mileage"] and float(out["duration"]) > 0:
         # recordMileage 单位是公里，duration 是秒
-        out["avg_speed_kmh"] = round(float(out["mileage"]) / (float(out["duration"]) / 3600), 2)
+        speed = float(out["mileage"]) * 3600 / float(out["duration"])
+        if not math.isfinite(speed):
+            raise ValueError("平均速度超出数值范围")
+        out["avg_speed_kmh"] = round(speed, 2)
     return out
+
+
+def _validate_import(record):
+    data = record.get("data") if isinstance(record, dict) else None
+    pts = data.get("pointsList") if isinstance(data, dict) else None
+    if not isinstance(pts, list) or not pts:
+        raise ValueError("任务表需要非空 data.pointsList 数组")
+    for i, point in enumerate(pts, 1):
+        if not isinstance(point, dict) or not isinstance(point.get("point"), str):
+            raise ValueError(f"第 {i} 点缺少 point 坐标")
+        try:
+            lon, lat = parse_point(point["point"])
+            if not (math.isfinite(lon) and math.isfinite(lat)):
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError(f"第 {i} 点坐标无效") from exc
+    if data.get("manageList") is not None and not isinstance(data["manageList"], list):
+        raise ValueError("manageList 必须是数组")
+    for key in ("recordMileage", "duration"):
+        if data.get(key) is not None:
+            try:
+                if not math.isfinite(float(data[key])):
+                    raise ValueError
+            except (ValueError, TypeError, OverflowError) as exc:
+                raise ValueError(f"{key} 必须是有限数值") from exc
+
+
+def _explicit_group(record):
+    raw = record.get("group") or record["data"].get("group")
+    group = normalize_task_group(raw)
+    if raw and not group:
+        raise ValueError(f"非法任务表组别: {raw!r}")
+    return group
+
+
+def save_history_task(root, record):
+    _validate_import(record)
+    if "group" in record:
+        group = _explicit_group(record)
+        record = dict(record, data=dict(record["data"]))
+        record.pop("group")
+        if group:
+            record["data"]["group"] = group
+    payload = _json_bytes(record)
+    _summary(record, "", len(payload), {})
+    return append_history(root, payload)
+
+
+def import_task(path: str, record: dict, *, overwrite=False) -> dict:
+    """Validate and compute the response before publishing either file."""
+    _validate_import(record)
+    name = os.path.basename(path)
+    with TASK_LOCK:
+        exists = os.path.exists(path)
+        if exists and not overwrite:
+            raise FileExistsError(f"已存在: {name}")
+        previous = load_task_groups_map(strict=True)
+        groups = previous.copy()
+        if "group" in record or "group" in record["data"]:
+            group = _explicit_group(record)
+        elif exists:
+            try:
+                old = load_task(path)
+            except ValueError:
+                old = {}  # Explicit overwrite may repair a previously damaged file.
+            group = get_task_group(old, name, previous)
+        else:
+            group = ""
+        record = dict(record, data=dict(record["data"]))
+        _update_group(record, groups, name, group)
+        payload = _json_bytes(record)
+        summary = _summary(record, path, len(payload), groups)
+        _write_grouped_task(path, payload, previous, groups, overwrite=exists and overwrite)
+        return summary
+
+
+def edit_task_file(action: str, path: str, dst: Optional[str] = None):
+    """Keep filename-based group assignments in sync with library file changes."""
+    with TASK_LOCK:
+        if not os.path.isfile(path):
+            raise FileNotFoundError(path)
+        previous = load_task_groups_map(strict=True)
+        groups = previous.copy()
+        name = os.path.basename(path)
+        if action == "delete":
+            groups.pop(name, None)
+            with _publish_groups(previous, groups):
+                os.remove(path)
+            return
+        if action not in ("copy", "rename") or not dst:
+            raise ValueError("需要操作类型和目标名称")
+        target = os.path.basename(dst)
+        if os.path.exists(dst):
+            raise FileExistsError(f"已存在: {target}")
+        if name in previous:
+            groups[target] = previous[name]
+        else:
+            groups.pop(target, None)
+        if action == "copy":
+            payload = Path(path).read_bytes()
+            record = json.loads(payload.decode("utf-8"))
+            _validate_import(record)
+            summary = _summary(record, dst, len(payload), groups)
+            _write_grouped_task(dst, payload, previous, groups, overwrite=False)
+            return summary
+        groups.pop(name, None)
+        with _publish_groups(previous, groups):
+            move_exclusive(path, dst)
 
 
 def curves(path: str, max_points: int = 400) -> Dict[str, Any]:

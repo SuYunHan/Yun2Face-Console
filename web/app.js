@@ -1760,20 +1760,39 @@ async function toProject() {
 async function uploadTasks(input) {
   const files = [...input.files];
   input.value = '';
+  if (!files.length) return;
+  const status = $('taskImportStatus');
+  let success = 0, failed = 0, skipped = 0;
+  status.textContent = `正在导入 ${files.length} 个文件…`;
   for (const f of files) {
-    const data = await new Promise(res => {
-      const fr = new FileReader(); fr.onload = () => res(fr.result); fr.readAsDataURL(f);
-    });
     try {
-      await api('/api/task', { action: 'upload', name: f.name, data });
+      const data = await new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(fr.result);
+        fr.onerror = fr.onabort = () => reject(fr.error || new Error('文件读取中断'));
+        fr.readAsDataURL(f);
+      });
+      const body = { action: 'upload', name: f.name, data };
+      try {
+        await api('/api/task', body);
+      } catch (e) {
+        if (!/^已存在[:：]/.test(e.message)) throw e;
+        if (!confirm(`${f.name} 已存在，覆盖？`)) {
+          skipped++;
+          log('已跳过 ' + f.name);
+          continue;
+        }
+        await api('/api/task', { ...body, overwrite: true });
+      }
+      success++;
       log('⬆ 已导入任务表 ' + f.name);
     } catch (e) {
-      if (/已存在/.test(e.message) && confirm(`${f.name} 已存在，覆盖？`)) {
-        await api('/api/task', { action: 'upload', name: f.name, data, overwrite: true });
-        log('⬆ 已覆盖 ' + f.name);
-      } else log(`⚠ ${f.name} 未导入：${e.message}`);
+      failed++;
+      log(`⚠ ${f.name} 未导入：${e.message}`);
     }
   }
+  status.textContent = `导入完成：成功 ${success}，失败 ${failed}，跳过 ${skipped}`;
+  log(status.textContent);
   await loadTasks();
 }
 

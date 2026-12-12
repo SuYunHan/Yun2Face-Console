@@ -1578,6 +1578,7 @@ img.zoom {
         <button onclick="document.getElementById('upt').click()">导入任务表</button>
         <input id="upt" type="file" accept=".json,application/json" multiple hidden onchange="uploadTasks(this)">
       </header>
+      <div class="hint" id="taskImportStatus" role="status"></div>
       <div class="table-scroll" role="region" aria-label="跑步任务表" tabindex="0">
         <table class="task-table">
           <thead><tr>

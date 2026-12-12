@@ -9,9 +9,9 @@
 """
 import argparse
 import json
-import os
 
 import main as _main
+from task_tools import save_history_task
 from yun_http import (
     BusinessException,
     DecodeException,
@@ -82,28 +82,8 @@ def select_option(options, title="请选择一个选项", show_indexes=True, per
 
 
 def save_history_record(text, history_path):
-    """保存历史记录到指定路径"""
-    os.makedirs(history_path, exist_ok=True)
-
-    files = os.listdir(history_path)
-    last = 0
-
-    # 找出最后一个文件编号
-    for file in files:
-        if file.startswith("tasklist_") and file.endswith(".json"):
-            try:
-                num = int(file.replace("tasklist_", "").replace(".json", ""))
-                last = max(last, num + 1)
-            except ValueError:
-                pass
-
-    target = os.path.join(history_path, f"tasklist_{last}.json")
-
-    with open(file=target, mode='w+', encoding="utf-8") as f:
-        print(f"保存记录到: {target}")
-        f.write(text)
-        f.flush()
-
+    """与 Web 共用校验和独占发布，避免并发导入覆盖旧记录。"""
+    target = str(save_history_task(history_path, json.loads(text)))
     return target
 
 
@@ -214,7 +194,7 @@ def his(client: YunClient, history_path: str):
         print(f"用时: {data.get('duration', '0')}秒")
         print(f"打卡点数: {data.get('recodeDislikes', '0')}")
         print(f"运动轨迹点: {len(data.get('pointsList', []))}个")
-    except OSError as e:
+    except (OSError, ValueError) as e:
         print(f"保存记录失败: {e}")
         return
 
