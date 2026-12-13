@@ -112,6 +112,13 @@ def bind_account(options, root, safe_name):
     student = options.get("student") or (Path(supplied).parent.name if supplied else "")
     if not isinstance(student, str) or not allowed(student) or student.strip() != student:
         raise ValueError("账号无效")
+    if options.get("face_student") not in (None, "", student):
+        raise ValueError("人脸素材必须属于当前学号")
+    face_fields = [options.get(key) for key in ("face_student", "face_photo", "face_stem")]
+    if any(face_fields) and not all(isinstance(v, str) and v.strip() for v in face_fields):
+        raise ValueError("人脸素材信息不完整")
+    if options.get("mode", "dry") not in ("dry", "real"):
+        raise ValueError("运行模式必须是 dry 或 real")
     path = account_path(root, student, safe_name)
     if supplied and os.path.normcase(os.path.abspath(supplied)) != os.path.normcase(path):
         raise ValueError("账号与配置不匹配")

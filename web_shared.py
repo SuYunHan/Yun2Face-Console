@@ -16,7 +16,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from config_store import protect_password, edit_config, existing_key, file_lock
+from config_store import (ConfigDataError, config_version, protect_password,
+                          edit_config, existing_key, file_lock)
 from task_storage import atomic_json
 from yun_http import SENSITIVE_KEYS, mask_proxy_url
 import yun_route  # 轨迹合成引擎（deform）
@@ -291,14 +292,24 @@ def build_preview(qs: dict, base_dir: str = BASE_DIR) -> dict:
     return {"error": "未知 scheme: " + scheme}
 
 
-def read_config_masked(config_path: str = CONFIG_PATH) -> dict:
+def read_config_snapshot(config_path):
+    # Parse and version the same bytes even if a CLI process replaces the file.
+    with open(config_path, "rb") as stream:
+        data = stream.read()
     cp = configparser.ConfigParser()
-    cp.read(config_path, encoding="utf-8")
-    out = {}
-    for sec in cp.sections():
-        out[sec] = {k: public_config_value(sec, k, v)
-                    for k, v in cp.items(sec, raw=True)}
-    return out
+    try:
+        cp.read_string(data.decode("utf-8-sig"))
+    except (configparser.Error, UnicodeError) as exc:
+        raise ConfigDataError("配置格式异常，请检查原文件") from exc
+    if not cp.sections():
+        raise ConfigDataError("配置为空，请检查原文件")
+    masked = {sec: {k: public_config_value(sec, k, v) for k, v in cp.items(sec, raw=True)}
+              for sec in cp.sections()}
+    return masked, config_version(config_path, data)
+
+
+def read_config_masked(config_path: str = CONFIG_PATH) -> dict:
+    return read_config_snapshot(config_path)[0]
 
 
 def save_config(payload: dict, config_path: str = CONFIG_PATH) -> None:
@@ -371,14 +382,26 @@ def save_map_config(payload: Dict[str, Any], base_dir: str = BASE_DIR) -> Dict[s
     cfg_file = os.path.join(base_dir, MAP_CONFIG_FILE)
     with file_lock(cfg_file):
         cfg = get_map_config(base_dir)
-        cfg.pop("inherited_from_ini", None)
+        inherited = cfg.pop("inherited_from_ini", False)
+        inherited_key = cfg.get("amap_key") if inherited else None
+        if inherited:
+            cfg.pop("amap_key", None)
         allowed_keys = {
             "provider", "map_type", "amap_key", "amap_security_code",
             "baidu_ak", "tencent_key", "osm_tile_url", "fallback_canvas",
         }
         for k in allowed_keys:
-            if k in payload:
-                cfg[k] = payload[k]
+            if k not in payload:
+                continue
+            value = payload[k]
+            if k == "amap_key" and inherited and value == inherited_key:
+                continue
+            if k == "fallback_canvas":
+                if not isinstance(value, bool):
+                    raise ValueError("fallback_canvas 必须为布尔值")
+            elif not isinstance(value, str):
+                raise ValueError("地图配置字段必须为字符串")
+            cfg[k] = value
         atomic_json(cfg_file, cfg)
-    return cfg
+        return get_map_config(base_dir)
 

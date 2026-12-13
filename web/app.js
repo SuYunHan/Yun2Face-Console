@@ -854,13 +854,16 @@ window.addEventListener('popstate', () => switchTab(tabFromUrl(), false));
 
 /* ================================================================ 运行控制 */
 const R = { runs: [], cfg: null, cur: null, since: 0, timer: null,
-            configs: [], projects: [], photos: [],
+            configs: [], projects: [], photos: [], loadRevision: 0, projectRevision: 0, folderRevision: 0,
             project: null, folder: '', taskFile: '',
             foldedDates: new Set(), timeZoneOffset: null };
 
 async function loadRunOptions() {
+  const revision = ++R.loadRevision;
   try {
     const [cfg, pj] = await Promise.all([api('/api/configs'), api('/api/projects')]);
+    if (revision !== R.loadRevision) return;
+    const previous = R.project?.student || S.student;
     R.cfg = cfg;
     R.configs = cfg.configs;
     R.projects = pj.projects;
@@ -868,30 +871,18 @@ async function loadRunOptions() {
 
     const ps = $('rProject');
     ps.innerHTML = R.projects.map((p, i) =>
-      `<option value="${i}">${p.student || p.name}` +
+      `<option value="${i}">${escHtml(p.student || p.name)}` +
       `${p.token ? '' : '（token 空）'}` +
-      `${p.school ? ' · ' + p.school : ''}</option>`).join('');
-    if (!R.projects.length) {
-      $('rHint').innerHTML = '<span class="badge b-bad">没发现任何账号项目</span>' +
-        ` 请确认 --projects-root（当前 ${pj.root}）下有 yunForNewVersion-&lt;学号&gt; 目录`;
-      return;
-    }
-    // 人脸源（所有学号目录下的照片）
-    const all = [];
-    for (const s of S.students) {
-      const j = await api('/api/images?student=' + encodeURIComponent(s.student));
-      for (const im of j.images) {
-        all.push({ student: s.student, name: im.name, stem: im.stem,
-                   ann: im.annotation.state !== 'missing' });
-      }
-    }
-    R.photos = all;
-    $('rPhoto').innerHTML = '<option value="">（不提供，遇到人脸任务会停止）</option>' +
-      all.map((p, i) => `<option value="${i}">${p.student}/${p.name}` +
-        `${p.ann ? '' : ' · 无标注'}</option>`).join('');
-    renderDetectOptions();
+      `${p.school ? ' · ' + escHtml(p.school) : ''}</option>`).join('');
+    ps.value = String(Math.max(0, R.projects.findIndex(p => p.student === previous)));
     await onProjectChange();
-  } catch (e) { log('加载运行选项失败：' + e.message); }
+  } catch (e) {
+    if (revision !== R.loadRevision) return;
+    R.projects = [];
+    $('rProject').innerHTML = '';
+    await onProjectChange();
+    log('加载运行选项失败：' + e.message);
+  }
 }
 
 /* 定时任务：列表 + 修改。
@@ -1272,44 +1263,69 @@ async function monitorStartedRun(id) {
 
 /* 选项目 → 带出它的配置与自己的 tasks_* 目录 */
 async function onProjectChange() {
-  const i = $('rProject').value;
-  R.project = R.projects[Number(i)];
-  if (!R.project) return;
+  const revision = ++R.projectRevision;
+  const oldStudent = R.project?.student;
+  const project = R.projects[Number($('rProject').value)] || null;
+  R.project = project;
+  R.photos = [];
+  $('rPhoto').innerHTML = '<option value="">（不提供）</option>';
+  $('rPhoto').value = '';
+  renderDetectOptions();
+  if (!project || oldStudent !== project.student) {
+    $('rMode').value = 'dry';
+    $('rSaveToken').checked = false;
+  }
   const fs = $('rFolder');
-  const dirs = R.project.task_dirs || [];
+  const dirs = project?.task_dirs || [];
   fs.innerHTML = dirs.map(d =>
     `<option value="${d.name}">${d.name}（${d.files} 个表）</option>`).join('') ||
-    '<option value="">（该项目下没有 tasks_* 目录）</option>';
-  // 默认优先 tasks_else（各学号自己放表的地方）
-  const prefer = dirs.find(d => d.name === 'tasks_else') || dirs[0];
-  if (prefer) fs.value = prefer.name;
-  await onFolderChange();
+    '<option value="">（该项目下没有任务表目录）</option>';
+  fs.value = (dirs.find(d => d.name === 'tasks_else') || dirs[0])?.name || '';
+  const tasks = onFolderChange();
+  if (!project) {
+    $('rHint').textContent = '未找到可用的账号项目';
+    return tasks;
+  }
+  const student = project.student;
+  try {
+    const j = await api('/api/images?student=' + encodeURIComponent(student));
+    if (revision !== R.projectRevision) return;
+    R.photos = j.images.map(im => ({student, name: im.name, stem: im.stem,
+                                  ann: im.annotation?.state !== 'missing'}));
+    $('rPhoto').innerHTML = '<option value="">（不提供）</option>' +
+      R.photos.map((p, i) => `<option value="${i}">${escHtml(p.name)}${p.ann ? '' : ' · 无标注'}</option>`).join('');
+  } catch (e) {
+    if (revision === R.projectRevision) log('读取当前账号照片失败：' + e.message);
+  }
+  await tasks;
 }
 
-/* 选目录 → 列出该目录里的表 */
 async function onFolderChange() {
+  const revision = ++R.folderRevision;
   R.folder = $('rFolder').value;
+  R.taskFile = '';
+  R.multiTask = false;
   const ts = $('rTask');
-  if (!R.project || !R.folder) {
-    ts.innerHTML = '<option value="">（无）</option>';
-    R.taskFile = '';
-    renderConfigHint();
-    previewCmd();
-    return;
-  }
-  try {
-    const j = await api(`/api/tasks?project=${encodeURIComponent(R.project.path)}` +
-                        `&folder=${encodeURIComponent(R.folder)}`);
-    ts.innerHTML = j.tasks.filter(t => !t.error).map(t =>
-      `<option value="${t.file}">${t.file} · ${t.mileage}km · ${t.duration}s · 配速${t.pace}</option>`
-    ).join('') || '<option value="">（该目录下没有表）</option>';
-    R.taskFile = ts.value || '';
-    if (j.tasks.length > 1) {
-      R.multiTask = true;
-    } else {
-      R.multiTask = false;
+  ts.disabled = true;
+  ts.innerHTML = '<option value="">（无）</option>';
+  ts.value = '';
+  if (R.project && R.folder) {
+    try {
+      const j = await api(`/api/tasks?project=${encodeURIComponent(R.project.path)}` +
+                          `&folder=${encodeURIComponent(R.folder)}`);
+      if (revision !== R.folderRevision) return;
+      const tasks = j.tasks.filter(t => !t.error);
+      ts.innerHTML = tasks.map(t =>
+        `<option value="${escHtml(t.file)}">${escHtml(t.file)} · ${t.mileage}km · ${t.duration}s · 配速${t.pace}</option>`
+      ).join('') || '<option value="">（该目录下没有表）</option>';
+      ts.disabled = !tasks.length;
+      R.taskFile = ts.value || '';
+      R.multiTask = tasks.length > 1;
+    } catch (e) {
+      if (revision !== R.folderRevision) return;
+      log('读取任务表失败：' + e.message);
     }
-  } catch (e) { log('读取任务表失败：' + e.message); }
+  }
   renderConfigHint();
   previewCmd();
 }
@@ -1395,6 +1411,7 @@ async function startRun() {
   const o = runOptions();
   if (!R.project) { alert('先选账号项目'); return; }
   if (!R.folder) { alert('该项目下没有 tasks_* 任务表目录'); return; }
+  if ($('rTask').disabled) { alert('请等任务表加载成功后再启动'); return; }
   if (o.mode === 'real' && !confirm(
       `真实运行（账号 ${R.project.student || R.project.name}）会：\n` +
       '· 在服务端创建跑步记录\n· 上传轨迹与（可能）人脸比对\n' +
@@ -1598,6 +1615,7 @@ async function clearRuns() {
 }
 
 async function doLogin() {
+  const revision = R.projectRevision;
   const c = projectConfigPath();
   if (!c) { $('rHint').innerHTML = '<span class="badge b-warn">请先选择账号项目</span>'; return; }
   $('rHint').innerHTML = '<span class="badge b-dim">准备登录…</span>';
@@ -1606,6 +1624,7 @@ async function doLogin() {
   try {
     const r = await api('/api/runs', { action: 'login', student: R.project.student,
       save_token: $('rSaveToken').checked });
+    if (revision !== R.projectRevision) return;
     const nodeName = (r.node && r.node.name) ? r.node.name : '';
     const nodeNote = r.failover_from
       ? `（${escHtml(r.failover_from)} 405 → 自动经 ${escHtml(nodeName)} 登录）`
@@ -1617,6 +1636,7 @@ async function doLogin() {
              : '❌ 登录失败：' + (r.error || ''));
     await loadRunOptions();
   } catch (e) {
+    if (revision !== R.projectRevision) return;
     $('rHint').textContent = '登录请求失败：' + e.message;
   }
 }
@@ -1994,9 +2014,18 @@ function onMapTypeChanged(typeVal) {
   const provider = MAP_SYSTEM.config.provider || 'amap';
   MAP_SYSTEM.config.map_type = typeVal;
   updateMapTypeDesc(provider, typeVal);
+  cacheMapPreferences(MAP_SYSTEM.config);
+}
+
+function mapPreferences(config) {
+  const {provider, map_type, fallback_canvas} = config;
+  return {provider, map_type, fallback_canvas};
+}
+
+function cacheMapPreferences(config) {
   try {
-    localStorage.setItem('yun_map_config', JSON.stringify(MAP_SYSTEM.config));
-  } catch (_) {}
+    localStorage.setItem('yun_map_config', JSON.stringify(mapPreferences(config)));
+  } catch (_) { /* Browser storage is optional. */ }
 }
 
 const ROUTE = { meta: null, last: null, map: null, historyMap: null, mapKey: '', amapPromise: null };
@@ -2329,10 +2358,11 @@ async function loadMapConfig() {
   } catch (e) {
     try {
       const local = localStorage.getItem('yun_map_config');
-      if (local) Object.assign(MAP_SYSTEM.config, JSON.parse(local));
+      if (local) Object.assign(MAP_SYSTEM.config, mapPreferences(JSON.parse(local)));
     } catch (_) {}
   }
   const c = MAP_SYSTEM.config;
+  cacheMapPreferences(c);
   selectMapProvider(c.provider || 'amap');
   updateMapTypeOptions(c.provider || 'amap', c.map_type || 'normal');
   if ($('cfg_amap_key')) $('cfg_amap_key').value = c.amap_key || '';
@@ -2345,7 +2375,7 @@ async function loadMapConfig() {
 }
 
 async function saveMapConfig() {
-  const c = MAP_SYSTEM.config;
+  const c = {...MAP_SYSTEM.config};
   c.map_type = $('cfg_map_type')?.value || c.map_type || 'normal';
   c.amap_key = ($('cfg_amap_key')?.value || '').trim();
   c.amap_security_code = ($('cfg_amap_security_code')?.value || '').trim();
@@ -2355,8 +2385,9 @@ async function saveMapConfig() {
   c.fallback_canvas = $('cfg_fallback_canvas') ? $('cfg_fallback_canvas').checked : true;
 
   try {
-    localStorage.setItem('yun_map_config', JSON.stringify(c));
     const res = await api('/api/map-config', { config: c });
+    Object.assign(MAP_SYSTEM.config, res.config);
+    cacheMapPreferences(res.config);
     if ($('mapcfgStatus')) $('mapcfgStatus').textContent = `保存成功 · 当前地图提供商：${c.provider} · 图层：${c.map_type} · ${new Date().toLocaleTimeString()}`;
     log(`地图配置已更新：选用 ${c.provider} 地图提供商 (图层: ${c.map_type})`);
   } catch (e) {
@@ -2507,11 +2538,12 @@ function drawRoute(ref, send, c = $('routeCanvas')) {
   ctx.fillStyle = '#4c8dff'; ctx.fillText('当前路线', 100, 24);
 }
 
-const CONTROL_CONFIG = { revision: 0, student: null, saving: false };
+const CONTROL_CONFIG = { revision: 0, student: null, version: null, saving: false };
 
 function resetControlConfig() {
   CONTROL_CONFIG.revision++;
   CONTROL_CONFIG.student = null;
+  CONTROL_CONFIG.version = null;
   CONTROL_CONFIG.saving = false;
   $('configSave').disabled = true;
   $('configForm').replaceChildren();
@@ -2552,6 +2584,7 @@ async function loadControlConfig() {
       host.appendChild(box);
     }
     CONTROL_CONFIG.student = student;
+    CONTROL_CONFIG.version = j.version;
     $('configSave').disabled = false;
     $('configStatus').textContent = `已读取 ${student || '主项目'} · ${new Date().toLocaleTimeString()}`;
   } catch (e) {
@@ -2571,11 +2604,12 @@ async function saveControlConfig() {
   CONTROL_CONFIG.saving = true;
   $('configSave').disabled = true;
   try {
-    await api('/api/control-config', { student, config });
+    const result = await api('/api/control-config', { student, config, version: CONTROL_CONFIG.version });
     log(`已保存 ${student || '主项目'} 的 config.ini`);
     if (isCurrentControlConfig(student, revision)) {
+      CONTROL_CONFIG.version = result.version;
       document.querySelectorAll('#configForm input').forEach(input => {
-        if (input.type === 'password' && input.value) {
+        if (input.type === 'password' && input.value && input.value === config[input.dataset.sec]?.[input.dataset.key]) {
           input.value = ''; input.dataset.keep = '1'; input.placeholder = '已隐藏；留空保持原值';
         }
       });
