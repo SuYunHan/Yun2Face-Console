@@ -1665,8 +1665,8 @@ img.zoom {
             <b>漂移</b><label class="hint"><input type="checkbox" id="rDrift" style="width:auto"> 加轨迹漂移（-d）</label>
             <b>人脸源</b><select id="rPhoto" onchange="renderDetectOptions()"></select>
             <b>标注</b><select id="rDetect"></select>
-            <b>其它</b><label class="hint"><input type="checkbox" id="rSaveToken" style="width:auto">
-              续期后把新 token 写回配置</label>
+            <b>其它</b><label class="hint"><input type="checkbox" id="rSaveToken" onchange="previewCmd()" style="width:auto">
+              登录或续期后把新 token 写回配置</label>
           </div>
           <div id="rHint" class="hint" style="margin:8px 0"></div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -1709,6 +1709,7 @@ img.zoom {
             <input id="schTimeEnd" type="time" value="08:00" aria-label="结束时间">
           </div>
           <b>名称（可选）</b><input id="schName" placeholder="默认用学号，如：晨跑 / 夜跑">
+          <label class="hint"><input type="checkbox" id="schSaveToken" style="width:auto">登录或续期后保存令牌</label>
           <b>模式</b><select id="schMode"><option value="dry">离线演练</option><option value="real">真实运行</option></select>
           <b>任务目录</b><select id="schFolder" onchange="fillScheduleTasks()"></select>
           <b>任务表</b><select id="schTask"></select>

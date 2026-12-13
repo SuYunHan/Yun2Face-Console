@@ -21,7 +21,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 import yun_http
-from config_store import update_section
+from config_store import runtime_config, update_section
 from yun_http import YunClient, join_url
 from yun_http import encrypt_sm4, decrypt_sm4  # 兼容旧导出名
 
@@ -38,6 +38,8 @@ def md5_encryption(data):
 
 def load_conf(conf_path=None):
     path = conf_path or DEFAULT_CONF
+    if os.path.abspath(path) == DEFAULT_CONF:
+        path = runtime_config(path)
     if not os.path.exists(path):
         raise FileNotFoundError(f"配置文件不存在: {path}")
     conf = configparser.ConfigParser()

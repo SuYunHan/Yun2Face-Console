@@ -6,7 +6,78 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
-from task_storage import atomic_write
+from cryptography.fernet import Fernet, InvalidToken
+from task_storage import atomic_write, publish, staged_file
+
+_PASSWORD_PREFIX = "fernet:v1:"
+_KEY_PATH = Path(__file__).resolve().parent / "web_data" / "private" / "login.key"
+
+
+def runtime_config(path, *, dry_run=False):
+    """Keep the checked-in example read-only; never overwrite a local configuration."""
+    path = Path(path)
+    sample = path.with_name("config.example.ini")
+    if not path.exists() and sample.is_file():
+        if dry_run:
+            return str(sample)
+        with staged_file(path.parent, sample.read_bytes()) as staged:
+            try:
+                publish(staged, path, overwrite=False)
+            except FileExistsError:
+                pass
+    return str(path)
+
+
+def _cipher(create=False):
+    # An externally managed key takes precedence. Never replace a lost key on read.
+    try:
+        if "YUN_CREDENTIAL_KEY" in os.environ:
+            return Fernet(os.environ["YUN_CREDENTIAL_KEY"].encode("ascii"))
+        if create and not _KEY_PATH.exists():
+            _KEY_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with staged_file(_KEY_PATH.parent, Fernet.generate_key()) as staged:
+                try:
+                    publish(staged, _KEY_PATH, overwrite=False)
+                except FileExistsError:
+                    pass  # Another writer won the exclusive publication.
+        if os.name != "nt" and _KEY_PATH.stat().st_mode & 0o077:
+            raise ValueError("unsafe key permissions")
+        return Fernet(_KEY_PATH.read_bytes())
+    except (ValueError, OSError) as exc:
+        raise ValueError("凭据密钥缺失、无效或权限不安全，未使用明文回退") from exc
+
+
+def protect_password(value):
+    if not value:
+        return ""
+    return _PASSWORD_PREFIX + _cipher(create=True).encrypt(value.encode("utf8")).decode("ascii")
+
+
+def login_password(cp):
+    value = cp.get("Login", "password", raw=True, fallback="")
+    if not value.startswith(_PASSWORD_PREFIX):
+        return value  # Legacy, migrated on the next config save.
+    try:
+        return _cipher().decrypt(value[len(_PASSWORD_PREFIX):].encode("ascii")).decode("utf8")
+    except (InvalidToken, UnicodeError) as exc:
+        raise ValueError("无法解密登录密码，请检查原凭据密钥") from exc
+
+
+def _protect_legacy(cp):
+    if not cp.has_section("Login"):
+        return False
+    key = existing_key(cp, "Login", "password")
+    value = cp.get("Login", key, raw=True, fallback="")
+    if not value or value.startswith(_PASSWORD_PREFIX):
+        return False
+    cp["Login"][key] = protect_password(value)
+    return True
+
+
+def _serialize(cp):
+    buf = io.StringIO()
+    cp.write(buf)
+    return buf.getvalue().encode("utf-8")
 
 
 _LOCAL_LOCKS = [threading.Lock() for _ in range(32)]
@@ -38,6 +109,8 @@ def file_lock(path):
 @contextmanager
 def edit_config(path):
     path = Path(path).resolve(strict=True)
+    if path.name.lower().endswith(".example.ini"):
+        raise ValueError("示例配置只读，请使用本地 config.ini")
     with file_lock(path):
         original = path.read_bytes()
         cp = configparser.ConfigParser()
@@ -47,17 +120,19 @@ def edit_config(path):
             if not cp.sections():
                 raise ValueError("配置文件为空，未覆盖")
             before = {s: dict(cp.items(s, raw=True)) for s in cp.sections()}
+            if _protect_legacy(cp):
+                original = _serialize(cp)
             yield cp
+            _protect_legacy(cp)
             if before == {s: dict(cp.items(s, raw=True)) for s in cp.sections()}:
                 return
-            buf = io.StringIO()
-            cp.write(buf)
-            # Readers use case-insensitive keys; reject ambiguous duplicates.
-            configparser.ConfigParser().read_string(buf.getvalue())
+            data = _serialize(cp)
+            # Readers are case-insensitive. Reject ambiguous duplicate keys.
+            configparser.ConfigParser().read_string(data.decode("utf-8"))
         except configparser.Error as exc:
             raise ValueError("配置格式无效，未覆盖原文件") from exc
         atomic_write(str(path) + ".bak", original)
-        atomic_write(path, buf.getvalue().encode("utf-8"))
+        atomic_write(path, data)
 
 
 def existing_key(cp, section, name):
@@ -69,7 +144,10 @@ def update_section(path, section, values):
         if not cp.has_section(section):
             cp.add_section(section)
         for key, value in values.items():
-            cp.set(section, existing_key(cp, section, key), str(value))
+            text = str(value)
+            if section == "Login" and key.lower() == "password":
+                text = protect_password(text)
+            cp.set(section, existing_key(cp, section, key), text)
 
 
 def save_identity(path, result):

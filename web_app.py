@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import configparser
+import contextlib
 import glob
 from functools import wraps
 import hashlib
@@ -33,8 +34,9 @@ _LIB = os.path.join(HERE, "lib")
 if os.name == "nt" and os.path.isdir(_LIB) and _LIB not in sys.path:
     sys.path.append(_LIB)
 
+import console_access as access
 import core  # noqa: E402
-from config_store import edit_config, existing_key, save_identity
+from config_store import edit_config, existing_key, protect_password, runtime_config, save_identity
 from task_storage import atomic_json, atomic_write, staged_file, publish
 import face_check  # noqa: E402
 import node_manager  # noqa: E402
@@ -42,7 +44,7 @@ import task_tools  # noqa: E402
 from task_storage import TASK_LOCK, next_history_filename  # noqa: E402,F401
 import web_shared as route_web  # noqa: E402
 from account_context import AccountContext  # noqa: E402
-from yun_http import mask_proxy_url  # noqa: E402
+from yun_http import BusinessException, mask_proxy_url  # noqa: E402
 from flask import Flask, jsonify, request  # noqa: E402
 from PIL import Image  # noqa: E402
 from werkzeug.exceptions import BadRequest, HTTPException  # noqa: E402
@@ -281,6 +283,7 @@ def clear_finished_runs() -> None:
 
 def _mask_line(line: str) -> str:
     """日志脱敏：token / sign / 代理凭据之类的值不原样显示。"""
+    line = "\n".join(part for part in line.split("\n") if "LOGIN_DATA" not in part)
     line = re.sub(r'(?i)("?token"?\s*[:=]\s*")([^"]{4,})(")',
                   lambda m: m.group(1) + m.group(2)[:4] + "***" + m.group(3), line)
     line = re.sub(r"(?i)(token为[:：]\s*)(\S{4})\S*", r"\1\2***", line)
@@ -391,8 +394,7 @@ def _python_exe() -> str:
 def _main_argv(opts: Dict[str, Any]) -> List[str]:
     """把前端选项翻译成 main.py 的参数。绝不产生需要交互输入的命令行。
 
-    **每个项目（学号）用它自己那份 main.py 与 config.ini**：opts["project"] 决定一切，
-    不再有一个全局 project。人脸源用「学号 + 文件名」表达，这里解析成绝对路径。
+    账号使用独立配置和共享主程序。人脸源用「学号 + 文件名」表达。
     """
     # 代码和任务表统一来自主项目，账号目录只提供 config.ini 与人脸素材。
     proj = os.path.abspath(CFG["project"])
@@ -421,10 +423,9 @@ def _main_argv(opts: Dict[str, Any]) -> List[str]:
         argv += ["--face-detection", det]
 
     if opts.get("mode") != "dry":
-        # 学号项目的 main.py 支持业务 code=401 自动续期；网页运行必须开启
-        # 配置写回，否则新 token 只存在本次进程内。
-        argv += ["--login-retries", "2", "--login-retry-delay", "3",
-                 "--reauth-save-token"]
+        argv += ["--login-retries", "2", "--login-retry-delay", "3"]
+        if opts.get("save_token", True) is True:  # Old plans predate the checkbox.
+            argv.append("--reauth-save-token")
     return argv
 
 
@@ -559,7 +560,7 @@ def _prepare_task_dir(proj: str, folder: str, want: str, run_id: str, group: str
 def start_run(opts: Dict[str, Any]) -> Dict[str, Any]:
     """启动一个 main.py 实例。
 
-    - **项目由 opts["project"] 决定**（一个项目=一个账号=一份 config + 自己的 tasks_* 目录）。
+    - 仅允许受管账号配置，使用主项目共享任务表目录。
     - **指定 task_group 时从对应组别（男组/女组）中随机抽取一张表并复制到单表目录**。
     - **指定 task_file 时把该表复制到单表目录再 -t**，避免 main.py 随机换表。
     - 未指定 task_file 时按项目自身行为从目录里随机挑一张，并在 note 里如实说明。
@@ -567,7 +568,8 @@ def start_run(opts: Dict[str, Any]) -> Dict[str, Any]:
     import subprocess
 
     with _LOCK:
-        account_dir = os.path.abspath(opts.get("project") or CFG["project"])
+        opts = access.bind_account(opts, CFG["config_root"], _safe_name)
+        account_dir = opts["project"]
         proj = os.path.abspath(CFG["project"])
         if not os.path.isfile(os.path.join(proj, "main.py")):
             raise ValueError(f"主项目目录里没有 main.py: {proj}")
@@ -578,10 +580,14 @@ def start_run(opts: Dict[str, Any]) -> Dict[str, Any]:
         store = node_manager.load_nodes_store(NODES_FILE)
         primary_proxy = node_manager.read_account_proxy(cfgp)
         active_node = node_manager.match_node_for_proxy(store, primary_proxy)
+        identity = None
         proxy_override: Optional[str] = None
         failover_from = ""
         if opts.get("mode") != "dry":
-            renewal = ensure_real_credentials(cfgp)
+            renewal = ensure_real_credentials(cfgp, save_token=opts.get("save_token", True) is True)
+            if renewal.get("probe_error"):
+                raise ValueError("凭据预检未完成，未启动任务：" + renewal["probe_error"])
+            identity = renewal.pop("identity", None)
             if renewal.get("node"):
                 active_node = renewal["node"]
             if renewal.get("proxy_override"):
@@ -631,9 +637,22 @@ def start_run(opts: Dict[str, Any]) -> Dict[str, Any]:
         else:
             env.pop("YUN_PROXY_OVERRIDE", None)
         try:
+            if identity:
+                argv.append("--identity-stdin")
             proc = subprocess.Popen(
-                argv, cwd=proj, env=env, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+                argv, cwd=proj, env=env, stdin=subprocess.PIPE if identity else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=-1 if identity else 0)
+            if identity:
+                try:
+                    with contextlib.closing(proc.stdin) as channel:
+                        data = json.dumps(identity).encode("utf8")
+                        if channel.write(data) != len(data):
+                            raise OSError("临时凭据传递失败")
+                except Exception:
+                    proc.kill()
+                    proc.wait()
+                    proc.stdout.close()
+                    raise
         except Exception:
             _cleanup_task_pick(pick_dir)
             raise
@@ -1313,9 +1332,7 @@ def _schedule_next_run_matches(item: Dict[str, Any]) -> bool:
 def is_auth_failure(exc: Exception) -> bool:
     code = getattr(exc, "code", None)
     status = getattr(exc, "status", None)
-    text = str(getattr(exc, "msg", "") or exc).lower()
-    return (code in {401, "401", 403, "403"} or status in {401, 403}
-            or any(word in text for word in ("token", "unauthor", "auth", "登录", "凭据", "过期")))
+    return str(code).strip() == "401" or status == 401
 
 
 def persist_login_result(config_name: str, result: tuple) -> None:
@@ -1357,36 +1374,21 @@ def _call_with_405_failover(config_path: str, fn, *, primary_client=None):
 def do_login(config_name: str,
              save_token: bool = False,
              proxy_override: Optional[str] = None) -> Dict[str, Any]:
-    """在项目环境里跑一次登录并把新 token 写回配置。
-
-    为什么要它：真实运行要求 config 里有 token，否则子进程会停在"是否登录"的
-    交互询问上（我们以 stdin=DEVNULL 启动，会直接 EOF 失败）。这里用子进程调用
-    项目自己的 tools/Login.py，输入用管道喂进去，不修改项目代码。
-
-    注意：登录会让手机 App 的会话失效——这是同账号多客户端的固有代价。
-    """
+    """Internal result only. Never serialize this dict to an API response."""
     proj = CFG["project"]
     cfgp = os.path.abspath(config_name)
-    if not os.path.isfile(cfgp):
-        return {"ok": False, "error": f"配置文件不存在: {cfgp}"}
-    snippet = (
-        "import sys, configparser;"
-        "sys.path.insert(0, r'%s');"
-        "from tools.Login import Login;"
-        "cfg = configparser.ConfigParser(); cfg.read(r'%s', encoding='utf-8');"
-        "dn = cfg.get('User','device_name',fallback='') or 'Xiaomi';"
-        "se = cfg.get('User','sys_edition',fallback='') or '14';"
-        "import builtins; _n=[0];\n"
-        "def _in(p=''):\n"
-        "    _n[0]+=1\n"
-        "    return dn if _n[0]==1 else se\n"
-        "builtins.input=_in\n"
-        "r = Login.main(r'%s')\n"
-        "import base64, json\n"
-        "print('LOGIN_DATA', base64.b64encode(json.dumps(r).encode()).decode() if r else '-')\n"
-        "print('LOGIN_OK' if r else 'LOGIN_FAIL')\n"
-        "print('TOKEN', (r[0][:4]+'***') if r else '-')\n"
-    ) % (proj, cfgp, cfgp)
+    cfg = configparser.ConfigParser(interpolation=None)
+    try:
+        loaded = cfg.read(cfgp, encoding="utf-8")
+    except (configparser.Error, UnicodeError):
+        return {"ok": False, "error": "账号配置格式错误"}
+    if not loaded:
+        return {"ok": False, "error": "账号配置不存在"}
+    missing = [key for section, key in (("Login", "username"), ("Login", "password"),
+                                        ("Yun", "school_name"))
+               if not cfg.get(section, key, fallback="").strip()]
+    if missing:
+        return {"ok": False, "error": "缺少登录配置：" + ", ".join(missing)}
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
@@ -1396,32 +1398,36 @@ def do_login(config_name: str,
     else:
         env.pop("YUN_PROXY_OVERRIDE", None)
     try:
-        p = subprocess.run([_python_exe(), "-X", "utf8", "-c", snippet],
+        p = subprocess.run([_python_exe(), "-X", "utf8", "-m", "tools.console_login", cfgp],
                            cwd=proj, env=env, capture_output=True, timeout=300)
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "登录超时（300s）"}
     out = (p.stdout or b"").decode("utf-8", "replace")
     err = (p.stderr or b"").decode("utf-8", "replace")
-    ok = "LOGIN_OK" in out
     result = None
-    for line in out.splitlines():
-        if line.startswith("LOGIN_DATA "):
-            try:
-                result = tuple(json.loads(__import__("base64").b64decode(line.split(" ", 1)[1]).decode()))
-            except Exception:
-                result = None
+    if getattr(p, "returncode", 0) == 0:
+        for line in out.splitlines():
+            if line.startswith("LOGIN_DATA "):
+                try:
+                    values = json.loads(base64.b64decode(line[11:], validate=True))
+                    if (isinstance(values, list) and len(values) == 5 and
+                            all(isinstance(v, str) for v in values) and values[0].strip()):
+                        result = tuple(values)
+                except (TypeError, ValueError):
+                    pass
+                break
     store = node_manager.load_nodes_store(NODES_FILE)
     active_proxy = proxy_override if proxy_override is not None else node_manager.read_account_proxy(cfgp)
     active_node = node_manager.match_node_for_proxy(store, active_proxy)
-    if ok and result and save_token:
+    if result and save_token:
         persist_login_result(cfgp, result)
-    if ok and result is not None:
+    if result is not None:
         node_manager.record_node_ok(active_node["id"])
         return {
             "ok": True,
             "saved": bool(save_token),
             "node": node_manager._public_node(active_node),
-            "log": _mask_line("\n".join(out.strip().splitlines()[-12:])),
+            "identity": None if save_token else result,
             "error": "",
         }
     combined_err = out + "\n" + err
@@ -1436,22 +1442,29 @@ def do_login(config_name: str,
                     retry_res["proxy_override"] = cand["proxy"]
                     retry_res["failover_from"] = active_node["name"]
                     return retry_res
-    fail_lines = [
-        ln.strip() for ln in out.splitlines()
-        if ln.strip() and not ln.startswith(("LOGIN_DATA ", "LOGIN_OK", "LOGIN_FAIL", "TOKEN "))
-    ]
-    err_msg = (err.strip().splitlines() or fail_lines or ["登录失败"])[-1]
-    return {
-        "ok": False,
-        "saved": False,
-        "node": node_manager._public_node(active_node),
-        "log": _mask_line("\n".join(out.strip().splitlines()[-12:])),
-        "error": _mask_line(err_msg)[:200],
-    }
+    return {"ok": False, "saved": False, "error": "登录失败，请检查账号配置与服务状态"}
 
 
-def ensure_real_credentials(config_path: str) -> dict:
-    """真实运行前探测凭据与出口节点；token 失效自动续期，HTTP 405 时按策略自动切换健康节点。"""
+def _public_login(result):
+    node = result.get("node") or {}
+    public = {"ok": bool(result.get("ok")), "saved": bool(result.get("saved")),
+              "node": {"name": node.get("name", "")}}
+    if result.get("failover_from"):
+        public["failover_from"] = result["failover_from"]
+    if not public["ok"]:
+        public["error"] = result.get("error") or "登录失败"
+    return public
+
+
+def _probe_credentials(client):
+    response = client.post_json("/run/getHomeRunInfo", "")
+    code = response.get("code") if isinstance(response, dict) else None
+    if str(code).strip() != "200":
+        raise BusinessException(code, "凭据预检被拒绝")
+
+
+def ensure_real_credentials(config_path: str, *, save_token: bool = True) -> dict:
+    """Preflight requires business success; a decoded response alone is not sufficient."""
     conf = configparser.ConfigParser()
     conf.read(config_path, encoding="utf-8")
     token = (conf.get("User", "token", fallback="") or "").strip()
@@ -1459,18 +1472,24 @@ def ensure_real_credentials(config_path: str) -> dict:
     primary_proxy = node_manager.read_account_proxy(config_path)
     primary_node = node_manager.match_node_for_proxy(store, primary_proxy)
 
-    if not token:
-        result = do_login(config_path, save_token=True)
+    def renew(reason, node, override=None):
+        result = do_login(config_path, save_token=save_token, proxy_override=override)
         if not result.get("ok"):
-            raise ValueError(result.get("error") or "登录失败，无法获得凭据")
-        out: Dict[str, Any] = {"renewed": True, "reason": "token为空", "node": result.get("node") or primary_node}
-        if result.get("proxy_override"):
-            out["proxy_override"] = result["proxy_override"]
-            out["failover_from"] = result.get("failover_from") or primary_node["name"]
-        return out
+            raise ValueError(result.get("error") or "登录失败")
+        renewed = {"renewed": True, "reason": reason, "node": result.get("node") or node}
+        if not save_token:
+            if not result.get("identity"):
+                raise ValueError("未获得临时登录凭据")
+            renewed["identity"] = result["identity"]
+        proxy = result.get("proxy_override") or override
+        if proxy:
+            renewed.update(proxy_override=proxy, failover_from=primary_node["name"])
+        return renewed
+
+    if not token:
+        return renew("token为空", primary_node)
     try:
-        # 与 Yun_For_New 构造时相同的准入请求，覆盖真实启动前的凭据校验。
-        AccountContext.from_config(config_path).client.post_json("/run/getHomeRunInfo", "")
+        _probe_credentials(AccountContext.from_config(config_path).client)
         node_manager.record_node_ok(primary_node["id"])
         return {"renewed": False, "node": primary_node}
     except Exception as exc:  # noqa: BLE001
@@ -1479,9 +1498,8 @@ def ensure_real_credentials(config_path: str) -> dict:
             if store.get("auto_failover_405", True):
                 for cand in node_manager.failover_candidate_nodes(NODES_FILE, primary_proxy):
                     try:
-                        AccountContext.from_config(
-                            config_path, proxy_override=cand["proxy"]
-                        ).client.post_json("/run/getHomeRunInfo", "")
+                        _probe_credentials(AccountContext.from_config(
+                            config_path, proxy_override=cand["proxy"]).client)
                         node_manager.record_node_ok(cand["id"])
                         return {
                             "renewed": False,
@@ -1491,44 +1509,22 @@ def ensure_real_credentials(config_path: str) -> dict:
                         }
                     except Exception as cand_exc:  # noqa: BLE001
                         if is_auth_failure(cand_exc):
-                            node_manager.record_node_ok(cand["id"])
-                            result = do_login(config_path, save_token=True, proxy_override=cand["proxy"])
-                            if not result.get("ok"):
-                                raise ValueError("凭据已过期，自动续期失败：" + (result.get("error") or "登录失败"))
-                            return {
-                                "renewed": True,
-                                "reason": "凭据已过期",
-                                "node": cand,
-                                "proxy_override": cand["proxy"],
-                                "failover_from": primary_node["name"],
-                            }
+                            return renew("凭据已过期", cand, cand["proxy"])
+                        if isinstance(cand_exc, BusinessException):
+                            raise ValueError("凭据预检被拒绝，未启动任务") from cand_exc
                         if node_manager.is_http_405_error(cand_exc):
                             node_manager.record_node_405(cand["id"], str(cand_exc)[:140])
                             continue
-            return {"renewed": False, "node": primary_node, "probe_error": str(exc)[:240]}
-        if not is_auth_failure(exc):
-            return {"renewed": False, "node": primary_node, "probe_error": str(exc)[:240]}
-        result = do_login(config_path, save_token=True)
-        if not result.get("ok"):
-            raise ValueError("凭据已过期，自动续期失败：" + (result.get("error") or "登录失败"))
-        out = {"renewed": True, "reason": "凭据已过期", "node": result.get("node") or primary_node}
-        if result.get("proxy_override"):
-            out["proxy_override"] = result["proxy_override"]
-            out["failover_from"] = result.get("failover_from") or primary_node["name"]
-        return out
+            return {"renewed": False, "node": primary_node, "probe_error": "HTTP 405"}
+        if is_auth_failure(exc):
+            return renew("凭据已过期", primary_node)
+        if isinstance(exc, BusinessException):
+            raise ValueError("凭据预检被拒绝，未启动任务") from exc
+        return {"renewed": False, "node": primary_node, "probe_error": "网络或配置错误"}
 
 
 def discover_projects() -> List[Dict[str, Any]]:
-    """扫描 students_cofig，把每个学号的 config.ini 作为一个账号。
-
-    约定（本机现状就是如此）：
-        <projects_root>/yunForNewVersion-<学号>/   ← 各学号的独立项目
-        <projects_root>/yunForNewVersion-develop/   ← 本项目自身那份
-    兼容按学校再分一层：<projects_root>/<学校>/yunForNewVersion-<学号>/
-
-    每个项目对应用户自己的一份 config.ini 与自己的 tasks_* 目录——
-    这就是"每个学号用自己文件夹里的东西"，不需要前端再猜。
-    """
+    """扫描受管账号目录，以目录名作为稳定 ID，任务表由各账号共享。"""
     root = CFG["config_root"]
     out: List[Dict[str, Any]] = []
     seen = set()
@@ -1537,7 +1533,14 @@ def discover_projects() -> List[Dict[str, Any]]:
     cands = []
     if os.path.isdir(root):
         for d in sorted(glob.glob(os.path.join(root, "*"))):
-            if os.path.isdir(d) and os.path.isfile(os.path.join(d, "config.ini")):
+            name = os.path.basename(d)
+            if not NAME_RE.fullmatch(name) or not access.allowed(name):
+                continue
+            try:
+                path = access.account_path(root, name, _safe_name)
+            except ValueError:
+                continue
+            if os.path.isdir(d) and os.path.isfile(path):
                 cands.append((d, ""))
     for d, school in cands:
         d = os.path.abspath(d)
@@ -1551,23 +1554,18 @@ def discover_projects() -> List[Dict[str, Any]]:
         name = os.path.basename(d)
         rec: Dict[str, Any] = {
             "name": name, "path": d, "school_dir": school,
-            # 账号：优先取 config 里的 [Login] username，取不到就用目录名后缀
+            # 学号目录是权限与资源归属依据。
             "student": "", "school": "", "host": "", "device": "",
             "token": False, "proxy": "direct",
             "node_id": "direct", "node_name": "本机直连", "node_enabled": True,
             "task_dirs": [], "error": "",
         }
-        tail = name.split("yunForNewVersion-", 1)[-1]
-        if tail and tail != name:
-            rec["student"] = tail
-        elif NAME_RE.match(name):
-            rec["student"] = name
+        # Account identity is the managed directory, never a mutable login field.
+        rec["student"] = name
         if os.path.isfile(ini):
             try:
                 conf = configparser.ConfigParser()
                 conf.read(ini, encoding="utf-8")
-                rec["student"] = (conf.get("Login", "username", fallback="")
-                                  or rec["student"])
                 rec["school"] = conf.get("Yun", "school_name", fallback="")
                 rec["host"] = conf.get("Yun", "school_host", fallback="")
                 rec["device"] = conf.get("User", "device_name", fallback="")
@@ -1580,7 +1578,7 @@ def discover_projects() -> List[Dict[str, Any]]:
                 rec["node_name"] = matched_node["name"]
                 rec["node_enabled"] = bool(matched_node.get("enabled", True))
             except Exception as exc:  # noqa: BLE001
-                rec["error"] = f"config 读取失败: {type(exc).__name__}: {exc}"[:140]
+                rec["error"] = f"config 读取失败: {type(exc).__name__}"
         else:
             rec["error"] = "该目录下没有 config.ini"
         # 所有账号共享主项目的任务表目录。
@@ -1615,11 +1613,13 @@ def list_configs() -> List[Dict[str, Any]]:
                 "token": proj["token"], "username": proj["student"],
                 "school": proj["school"], "host": proj["host"],
             })
+    if not access.unrestricted():
+        return out
     # 兜底：当前 --project 下其它 *.ini（比如手写的 config_2.ini）
     proj = CFG["project"]
     if os.path.isdir(proj):
         for name in sorted(os.listdir(proj)):
-            if not name.lower().endswith(".ini"):
+            if not name.lower().endswith(".ini") or name.endswith(".example.ini"):
                 continue
             p = os.path.abspath(os.path.join(proj, name))
             if p in seen:
@@ -1636,7 +1636,7 @@ def list_configs() -> List[Dict[str, Any]]:
                     "host": conf.get("Yun", "school_host", fallback=""),
                 })
             except Exception as exc:  # noqa: BLE001
-                rec["error"] = f"{type(exc).__name__}: {exc}"[:120]
+                rec["error"] = type(exc).__name__
             out.append(rec)
     return out
 
@@ -1712,6 +1712,8 @@ def list_students() -> list:
         if student and NAME_RE.match(student):
             seen.add(student)
     for d in sorted(seen):
+        if not access.allowed(d):
+            continue
         images = _list_images(d)
         out.append({
             "student": d,
@@ -2146,7 +2148,7 @@ def _control_config_path(student: str = "") -> str:
     """当前配置页使用的配置文件：学号配置优先，空学号回退主配置。"""
     if student:
         student = _safe_name(student)
-        path = os.path.join(CFG["config_root"], student, "config.ini")
+        path = access.account_path(CFG["config_root"], student, _safe_name)
     else:
         path = os.path.join(CFG["project"], "config.ini")
     if not os.path.isfile(path):
@@ -2155,21 +2157,7 @@ def _control_config_path(student: str = "") -> str:
 
 
 def control_config(student: str = "") -> dict:
-    cp = configparser.ConfigParser()
-    path = _control_config_path(student)
-    cp.read(path, encoding="utf-8")
-    out: Dict[str, Dict[str, str]] = {}
-    for sec in cp.sections():
-        sec_out: Dict[str, str] = {}
-        for key, value in cp[sec].items():
-            if key.lower() in route_web.SENSITIVE_KEYS and value:
-                sec_out[key] = route_web.MASK
-            elif key.lower() == "proxy" and value:
-                sec_out[key] = mask_proxy_url(value)
-            else:
-                sec_out[key] = value
-        out[sec] = sec_out
-    return out
+    return route_web.read_config_masked(_control_config_path(student))
 
 
 def save_control_config(payload: dict, student: str = "") -> None:
@@ -2185,6 +2173,8 @@ def save_control_config(payload: dict, student: str = "") -> None:
                     continue
                 k_str = existing_key(cp, sec, str(key).strip())
                 v_str = "" if value is None else str(value)
+                if sec == "Login" and k_str.lower() == "password":
+                    v_str = protect_password(v_str)
                 if k_str.lower() == "proxy":
                     existing_val = cp.get(sec, k_str, fallback="")
                     if existing_val and v_str == mask_proxy_url(existing_val):
@@ -2202,6 +2192,11 @@ app.url_map.merge_slashes = False
 app.json.ensure_ascii = False
 app.json.sort_keys = False
 app.config["FRONTEND_ORIGINS"] = DEFAULT_FRONTEND_ORIGINS
+
+
+@app.before_request
+def _authorize_operator():
+    return access.authorize(RUNS)
 
 
 def _err(message, code=400):
@@ -2241,7 +2236,7 @@ def _api_headers(response):
         response.status_code = 204
         response.headers.pop("Content-Type", None)
     origin = request.headers.get("Origin")
-    if origin in app.config["FRONTEND_ORIGINS"]:
+    if app.config.get("OPERATORS") is None and origin in app.config["FRONTEND_ORIGINS"]:
         response.access_control_allow_origin = origin
         if request.method == "OPTIONS" and allowed_methods:
             response.headers["Access-Control-Allow-Methods"] = allowed_methods
@@ -2344,7 +2339,14 @@ def _default_probe_host() -> str:
 
 @app.get("/api/map-config")
 def api_get_map_config():
-    return jsonify({"ok": True, "config": route_web.get_map_config(HERE)})
+    config = route_web.get_map_config(HERE)
+    student = request.args.get("student")
+    if student and not config.get("amap_key"):
+        # Only the browser SDK key belongs here, not the rest of the INI.
+        cp = configparser.ConfigParser(interpolation=None)
+        cp.read(_control_config_path(student), encoding="utf-8")
+        config["amap_key"] = cp.get("User", "map_key", fallback="")
+    return jsonify({"ok": True, "config": config})
 
 
 @app.get("/api/nodes")
@@ -2410,14 +2412,16 @@ def api_get_projects():
 
 @app.get("/api/runs")
 def api_get_runs():
-    return jsonify({"ok": True, "runs": list_runs(), "time_zone": schedule_timezone_info()})
+    runs = [row for row in list_runs() if access.record_allowed(RUNS.get(row["id"], {}))]
+    return jsonify({"ok": True, "runs": runs, "time_zone": schedule_timezone_info()})
 
 
 @app.get("/api/schedules")
 def api_get_schedules():
     if app.config.get("SCHEDULE_STORE_ERROR"):
         return _err(app.config["SCHEDULE_STORE_ERROR"], 503)
-    return jsonify(ok=True, schedules=list_schedules(), time_zone=schedule_timezone_info())
+    schedules = [item for item in list_schedules() if access.record_allowed(item.get("options") or {})]
+    return jsonify(ok=True, schedules=schedules, time_zone=schedule_timezone_info())
 
 
 @app.get("/api/run")
@@ -2578,6 +2582,9 @@ def api_post_history_save():
 def api_post_runs():
     body = _request_json()
     act = body.get("action")
+    if act in ("start", "login"):
+        body = access.bind_account(body, CFG["config_root"], _safe_name)
+        body.setdefault("save_token", False)
     if act == "start":
         try:
             return jsonify({"ok": True, **start_run(body)})
@@ -2590,7 +2597,8 @@ def api_post_runs():
         clear_finished_runs()
         return jsonify({"ok": True, "runs": list_runs()})
     if act == "login":
-        return jsonify(do_login(body.get("config", ""), save_token=bool(body.get("save_token"))))
+        result = do_login(body["config"], save_token=body.get("save_token") is True)
+        return jsonify(_public_login(result))
     return _err("未知 runs 动作")
 
 
@@ -2600,6 +2608,13 @@ def api_post_schedules():
         return _err(app.config["SCHEDULE_STORE_ERROR"], 503)
     body = _request_json()
     act = body.get("action")
+    if act in ("create", "update") and "options" in body:
+        options = _clean_schedule_options(body["options"])
+        if "config" in options or "student" in options:
+            options = access.bind_account(options, CFG["config_root"], _safe_name)
+        if act == "create":
+            options.setdefault("save_token", False)
+        body["options"] = options
     if act == "create":
         try:
             item = create_schedule(body)
@@ -3032,6 +3047,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Yun2Face JSON API 与定时调度器")
     ap.add_argument("--host", default="127.0.0.1", help="仅允许回环地址；远程访问请使用 HTTPS 鉴权反向代理")
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--operators", default=os.environ.get("YUN_OPERATORS_FILE"),
+                    help="可选的操作员 JSON；指定后 API 强制 Basic 认证及学号权限")
     ap.add_argument("--config-root", default=CFG["config_root"], help="学号配置目录，默认项目根/students_cofig")
     ap.add_argument("--photos", default=CFG["photos"], help="照片根目录")
     ap.add_argument("--annos", default=CFG["annos"], help="标注根目录")
@@ -3058,6 +3075,10 @@ def main(argv=None) -> int:
     if not is_loopback:
         ap.error("--host 仅允许回环地址（如 127.0.0.1 或 ::1）；远程访问请配置鉴权反向代理")
     args.host = host
+    try:
+        app.config["OPERATORS"] = access.load_operators(args.operators, NAME_RE)
+    except (OSError, ValueError) as exc:
+        ap.error(f"无法加载操作员配置：{exc}")
 
     from waitress import create_server
 
@@ -3069,6 +3090,7 @@ def main(argv=None) -> int:
     CFG["tasks"] = os.path.abspath(args.tasks)
     CFG["project_tasks"] = os.path.abspath(args.project_tasks)
     CFG["project"] = os.path.abspath(args.project)
+    runtime_config(os.path.join(CFG["project"], "config.ini"))
     CFG["projects_root"] = os.path.abspath(args.projects_root)
     CFG["python"] = args.python
     CFG["dry_home"] = os.path.abspath(args.dry_home)

@@ -24,6 +24,8 @@ sudo journalctl -u yunfornewversion-web.service -f
 
 ## 通过 HTTPS 远程访问
 
+下方是单管理员部署。多人按学号分权时，请先阅读 [控制台认证与升级](../docs/CONSOLE_AUTH.md)，启用操作员文件，并按该文档调整反向代理的认证头。
+
 API 只允许监听回环地址，默认是 `127.0.0.1:8765`。远程访问时，把 [nginx-console.conf](nginx-console.conf) 纳入独立 HTTPS 站点；它对页面、静态资源和 API 都要求 Basic Auth，不把代理认证凭据传给 Flask。不要把 8765 端口直接发布，也不要把这个片段放入明文 HTTP 站点。生产环境用页面同源 API（`YUN_API_BASE_URL` 为 `''`）。
 
 控制台新建学号只使用随仓库提供的 [空白账号模板](account-config.example.ini)，不会继承主项目的账号或密钥。新建后请为对应学号单独填写学校、账号和部署所需参数。

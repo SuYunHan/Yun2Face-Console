@@ -26,7 +26,7 @@ import time
 import requests
 import json
 import configparser
-from config_store import save_identity
+from config_store import runtime_config, save_identity
 import copy
 import hashlib
 from typing import List, Dict, Optional
@@ -132,6 +132,8 @@ def set_args(conf_path: str):
     global _CONF, _CLIENT, _SM2_BOX, sm2_crypt
 
     resolved = resolve_cli_path(conf_path)
+    if resolved == project_resource("config.ini"):
+        runtime_config(resolved)
     if not os.path.exists(resolved):
         raise FileNotFoundError(f"配置文件不存在: {resolved}")
 
@@ -256,7 +258,7 @@ def recover_token() -> Optional[str]:
     print(f"[续期] 重新登录：身份取值 {identity.get('used_for', '')}")
 
     def _do_login():
-        return Login.main(conf_path, device_name=identity.get("device_name"),
+        return Login.main(conf_path, device_name=identity.get("device_name"), interactive=False,
                           sys_edition=identity.get("sys_edition"),
                           sys_version=identity.get("sys_version"))
 
@@ -320,6 +322,7 @@ def parse_args():
                         help='配置文件路径（相对路径按调用者工作目录解析；缺省为项目根 config.ini）')
     parser.add_argument('-t', '--task_path', type=str, default=None,
                         help='任务文件路径（相对路径按调用者工作目录解析；缺省为项目根 tasks_fch）')
+    parser.add_argument("--identity-stdin", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument('-a', '--auto_run', action='store_true', help='自动跑步，默认打表')
     parser.add_argument('-d', '--drift', action='store_true', help='是否添加漂移')
     parser.add_argument('--route-config', default=None,
@@ -339,7 +342,7 @@ def parse_args():
                         help='声明输入已是镜像翻转（照片源默认不镜像，无前置相机标志）')
     # 会话续期（yun_session）：token 过期自动重登并重发一次
     parser.add_argument('--login-retries', dest='login_retries', type=int, default=2,
-                        help='登录失败重试次数，仅对传输层失败（连接失败/超时）重试；'
+                        help='登录失败重试次数，仅对连接建立超时重试；'
                              '凭据被拒一律不重试。默认 2（即最多尝试 2 次）')
     parser.add_argument('--login-retry-delay', dest='login_retry_delay', type=float, default=3.0,
                         help='登录重试间隔秒数，默认 3.0')
@@ -1563,6 +1566,8 @@ def main(run=True):
     # 几何预检在账号配置、登录、getHomeRunInfo 和 start 之前完成。
     args.generated_task = yun_route.generate(resolve_cli_path(route_path)) if route_path else None
     cfg_path = resolve_cli_path(args.config_path) if args.config_path else project_resource("config.ini")
+    if cfg_path == project_resource("config.ini"):
+        cfg_path = runtime_config(cfg_path, dry_run=args.dry_run)
     task_path = resolve_cli_path(args.task_path) if args.task_path else project_resource("tasks_fch")
     if args.generated_task is None and (args.dry_run or (run and args.auto_run)):
         _task_json_names(task_path)
@@ -1577,6 +1582,17 @@ def main(run=True):
         # 评审 §3-A.5：dry-run 不登录、不探测、不 sleep、不写配置（因此也不装续期）
         run_dry(cfg_path, task_path, args)
         return
+
+    if getattr(args, "identity_stdin", False):
+        try:
+            values = json.load(sys.stdin)
+            if not (isinstance(values, list) and len(values) == 5
+                    and all(isinstance(v, str) for v in values) and values[0].strip()):
+                raise ValueError
+        except (ValueError, OSError):
+            print("临时登录凭据无效，未启动")
+            return 1
+        apply_login_result(*values, conf_path=cfg_path)
 
     # token 过期自动续期：401 → 用配置账密重登 → 重发一次（安全边界见 yun_session）
     install_session_recovery()

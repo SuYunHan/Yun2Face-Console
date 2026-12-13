@@ -19,7 +19,7 @@ import main as M
 import yun_face as yf
 import yun_http as yh
 
-CFG = os.path.join(os.path.dirname(__file__), "..", "config.ini")
+CFG = os.path.join(os.path.dirname(__file__), "..", "config.example.ini")
 BOX_PASS = (100.0, 120.0, 260.0, 360.0)
 PTS_PASS = [(130.0, 180.0), (230.0, 180.0), (180.0, 240.0),
             (140.0, 300.0), (220.0, 300.0)]

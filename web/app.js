@@ -218,6 +218,7 @@ async function selectStudent(name, refreshTab = true) {
     for (const id of ['scheduleList', 'schPhoto', 'schDetect', 'schTask', 'schOrphans']) $(id).innerHTML = '';
     $('schName').value = '';
     $('schMode').value = 'dry';
+    $('schSaveToken').checked = false;
     $('schTimeStart').value = '07:00';
     $('schTimeEnd').value = '08:00';
     setSelectedScheduleDays([1, 2, 3, 4, 5, 6, 7]);
@@ -1112,6 +1113,7 @@ async function applyScheduleForm(item) {
     $('schTimeEnd').value = '08:00';
   }
   $('schMode').value = o.mode === 'real' ? 'real' : 'dry';
+  $('schSaveToken').checked = o.save_token !== false;
   await fillScheduleFolders();
   if (revision !== SCH.revision) return;
   if (o.task_folder && [...$('schFolder').options].some(x => x.value === o.task_folder)) {
@@ -1146,6 +1148,7 @@ async function editSchedule(id) {
 
 function cancelScheduleEdit() {
   SCH.editing = null;
+  $('schSaveToken').checked = false;
   setSelectedScheduleDays([1, 2, 3, 4, 5, 6, 7]);
   updateScheduleFormMode();
   log('已取消修改定时任务');
@@ -1188,7 +1191,7 @@ async function saveSchedule() {
   if (!selectedGroup) { alert('请选择任务表组别'); return; }
   const photo = $('schPhoto').value === '' ? null : SCH.photos[Number($('schPhoto').value)];
   const options = { mode: $('schMode').value, project: p.path, student: p.student || S.student,
-    config: p.config, task_folder: $('schFolder').value, task_file: selectedGroup, task_group: selectedGroup,
+    save_token: $('schSaveToken').checked, task_folder: $('schFolder').value, task_file: selectedGroup, task_group: selectedGroup,
     face_student: photo ? S.student : null, face_photo: photo ? photo.name : null,
     face_stem: photo ? photo.stem : null };
   const name = ($('schName').value || '').trim() || (p.student || S.student);
@@ -1219,6 +1222,7 @@ async function saveSchedule() {
       $('schName').value = '';   // 新建成功后清空名称，避免下一条沿用
       setSelectedScheduleDays([1, 2, 3, 4, 5, 6, 7]);
     }
+    $('schSaveToken').checked = false;
     updateScheduleFormMode();
     await loadSchedules();
   } catch (e) {
@@ -1361,7 +1365,6 @@ function runOptions() {
     mode: $('rMode').value,
     project: R.project ? R.project.path : '',
     student: R.project ? R.project.student : '',
-    config: projectConfigPath(),          // 用项目自己的 config.ini，避免串号
     task_folder: R.folder || null,        // -t 指向该学号自己的 tasks_* 目录
     task_file: $('rTask').value || null,
     drift: $('rDrift').checked,
@@ -1384,7 +1387,7 @@ function previewCmd() {
   if (o.drift) parts.push('-d');
   if (p) parts.push(`--face-photo <照片根>/${p.student}/${p.name}`);
   if (p) parts.push(`--face-detection <标注根>/${p.student}/${p.stem}.json`);
-  if (o.mode === 'real') parts.push('--login-retries 2 --login-retry-delay 3 --reauth-save-token');
+  if (o.mode === 'real') parts.push('--login-retries 2 --login-retry-delay 3' + (o.save_token ? ' --reauth-save-token' : ''));
   $('rCmd').textContent = `cd ${R.project.name}  &&  ` + parts.join(' ');
 }
 
@@ -1601,20 +1604,20 @@ async function doLogin() {
   if (!confirm('登录会让手机 App 的会话失效（同账号多客户端的固有代价）。继续？')) return;
   $('rHint').innerHTML = '<span class="badge b-dim">登录中…</span>';
   try {
-    const r = await api('/api/runs', { action: 'login', config: c,
+    const r = await api('/api/runs', { action: 'login', student: R.project.student,
       save_token: $('rSaveToken').checked });
     const nodeName = (r.node && r.node.name) ? r.node.name : '';
     const nodeNote = r.failover_from
       ? `（${escHtml(r.failover_from)} 405 → 自动经 ${escHtml(nodeName)} 登录）`
       : (nodeName ? `（节点：${escHtml(nodeName)}）` : '');
     $('rHint').innerHTML = r.ok
-      ? `<span class="badge b-ok">登录成功，token 已就绪${r.saved ? '，已写回配置' : ''}${nodeNote}</span>`
+      ? `<span class="badge b-ok">登录成功${r.saved ? '，已写回配置' : '（仅验证，未保存令牌）'}${nodeNote}</span>`
       : `<span class="badge b-bad">登录失败</span> ${escHtml(r.error || '')}`;
     log(r.ok ? `✅ 登录成功${r.failover_from ? `（${r.failover_from} 405 → ${nodeName}）` : (nodeName ? `（节点：${nodeName}）` : '')}`
              : '❌ 登录失败：' + (r.error || ''));
     await loadRunOptions();
   } catch (e) {
-    $('rHint').innerHTML = `<span class="badge b-bad">登录请求失败</span> ${e.message}`;
+    $('rHint').textContent = '登录请求失败：' + e.message;
   }
 }
 
@@ -2082,9 +2085,8 @@ function loadLeaflet() {
 async function getEffectiveAmapKey() {
   if (MAP_SYSTEM.config.amap_key) return MAP_SYSTEM.config.amap_key;
   try {
-    const cfg = await api('/api/control-config' + (S.student ? `?student=${encodeURIComponent(S.student)}` : ''));
-    const mapKey = (((cfg.config || {}).User || {}).map_key || '').trim();
-    return mapKey;
+    const cfg = await api('/api/map-config' + (S.student ? '?student=' + encodeURIComponent(S.student) : ''));
+    return ((cfg.config || {}).amap_key || '').trim();
   } catch (e) {
     return '';
   }
@@ -2540,6 +2542,9 @@ async function loadControlConfig() {
         if (key.toLowerCase() === 'map_key') continue; // 将项目配置中每个学号的map_key栏移除，但不移除配置文件中的map_key
         const label = document.createElement('label'); label.textContent = key;
         const input = document.createElement('input'); input.dataset.sec = sec; input.dataset.key = key;
+        if (val === '__MASKED__' || ['password', 'token', 'privatekey', 'md5key', 'cipherkey', 'cipherkeyencrypted'].includes(key.toLowerCase())) {
+          input.type = 'password'; input.autocomplete = 'new-password';
+        }
         if (val === '__MASKED__') { input.placeholder = '已隐藏；留空保持原值'; input.dataset.keep = '1'; }
         else input.value = val;
         grid.append(label, input);
@@ -2569,6 +2574,11 @@ async function saveControlConfig() {
     await api('/api/control-config', { student, config });
     log(`已保存 ${student || '主项目'} 的 config.ini`);
     if (isCurrentControlConfig(student, revision)) {
+      document.querySelectorAll('#configForm input').forEach(input => {
+        if (input.type === 'password' && input.value) {
+          input.value = ''; input.dataset.keep = '1'; input.placeholder = '已隐藏；留空保持原值';
+        }
+      });
       $('configStatus').textContent = `保存成功 ${student || '主项目'} · ${new Date().toLocaleTimeString()}`;
     }
   } catch (e) {

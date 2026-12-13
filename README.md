@@ -107,6 +107,8 @@ out/                                 # 任务表锁定副本与缩略图缓存
 
 ## 配置
 
+**升级提示**：原根配置改为 `config.example.ini`，本地 `config.ini` 不再跟踪。升级前请备份有修改的旧配置。更新依赖后再启动。登录密码的加密、凭据密钥备份、令牌保存选项以及可选的多操作员权限请见 [控制台认证与升级](docs/CONSOLE_AUTH.md)。
+
 每个学号一份 `config.ini`（网页「项目配置」页可直接编辑，也可手工改 `students_cofig/<学号>/config.ini`）：
 
 ### `[Yun]` 主机与协议参数
@@ -116,13 +118,13 @@ out/                                 # 任务表锁定副本与缩略图缓存
 | `yun_host` | 云运动主接口地址 |
 | `school_host` | 学校跑步接口地址（形如 `https://sports.example.com:8000`；带 `/m-api/` 或私网 IP 时要保留完整 URL） |
 | `school_id` / `school_name` / `school_login_url` | 学校目录参数（`school_login_url` 需与学校对应，如 `appLogin` / `appLoginHGD`） |
-| `app_edition` | 请求头 `version`，按当前 App 版本填（本仓库 `config.ini` 为 `3.6.7`；协议分析基线 3.6.6） |
+| `app_edition` | 请求头 `version`，按当前 App 版本填（本仓库 `config.example.ini` 为 `3.6.7`；协议分析基线 3.6.6） |
 | `PublicKey` / `PrivateKey` | SM2 密钥对；生产加密只需要公钥，仓库示例私钥不配对属正常 |
 | `cipherkey` / `cipherkeyencrypted` | 登录/学校目录旧路线的固定 SM4 key 与其 SM2 密文 |
 | `md5key` | 签名用 appsecret |
 | `platform` | 固定 `android` |
 
-仓库自带的 `config.ini` 已指向 **安徽邮电职业技术学院（schoolId=195，`sports.aiyyd.com:8000`）**，换学校请改这里。
+仓库自带的 `config.example.ini` 已指向 **安徽邮电职业技术学院（schoolId=195，`sports.aiyyd.com:8000`）**，换学校请改这里。
 
 ### `[User]` 身份
 
@@ -254,7 +256,7 @@ Yun2Face-Console/
 ├─ docs/                   # USAGE / ARCHITECTURE / ROUTE_GENERATION / 学校目录
 ├─ tests/                  # 离线 pytest 测试
 ├─ examples/routes/        # 路线生成示例配置
-├─ config.ini              # 示例配置（安徽邮电职业技术学院，schoolId=195）
+├─ config.example.ini      # 示例配置（安徽邮电职业技术学院，schoolId=195）
 ├─ students_cofig/         # 运行时生成：每学号 config.ini（含 token，不入库）
 ├─ sutdents_face/          # 运行时生成：人脸照片（不入库）
 ├─ students_face_json/     # 运行时生成：人脸标注（不入库）

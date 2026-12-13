@@ -223,6 +223,8 @@ __marimo__/
 .agents/
 map_config.json
 map_config.json.lock
+/config.ini
+/operators.json
 *.ini.lock
 *.ini.bak
 students_cofig/

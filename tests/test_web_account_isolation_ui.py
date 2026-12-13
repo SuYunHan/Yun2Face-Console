@@ -155,3 +155,23 @@ def test_history_reset_and_late_preview_cannot_save_under_other_account():
         await saveHistoryPreview();
         assert.equal(requests.length, 1);
     """)
+
+
+def test_password_is_hidden_cleared_after_save_and_preserved_when_blank():
+    _run_js(r"""
+        const load = loadControlConfig();
+        requests[0].resolve({config: {Login: {password: '__MASKED__'}}});
+        await load;
+        const input = $('configForm').inputs()[0];
+        assert.equal(input.type, 'password');
+        input.value = 'fixture-secret';
+        const save = saveControlConfig();
+        assert.equal(requests[1].body.config.Login.password, 'fixture-secret');
+        requests[1].resolve({ok: true});
+        await save;
+        assert.equal(input.value, '');
+        const again = saveControlConfig();
+        assert.equal(requests[2].body.config.Login.password, '__KEEP__');
+        requests[2].resolve({ok: true});
+        await again;
+    """)

@@ -116,14 +116,11 @@ class ReauthPolicy:
 
 # ---------------------------------------------------------------- 登录重试策略
 # 只对这些异常重试：它们是"没问到"，不是"问到了被拒绝"
-RETRYABLE_LOGIN_ERRORS = (
-    requests.exceptions.ConnectionError,
-    requests.exceptions.Timeout,
-)
+RETRYABLE_LOGIN_ERRORS = (requests.exceptions.ConnectTimeout,)
 
 
 def retryable_login_exception(exc: BaseException) -> bool:
-    """登录失败是否值得重试：仅传输层（连接失败/超时）值得，凭据/业务失败一律不重试。"""
+    """登录失败是否值得重试：仅确定未建立连接的连接超时，凭据/业务失败一律不重试。"""
     return isinstance(exc, RETRYABLE_LOGIN_ERRORS)
 
 
@@ -131,7 +128,7 @@ def login_with_retries(login: Callable[[], Any],
                        attempts: int = 2, delay: float = 3.0,
                        sleep: Callable[[float], None] = time.sleep,
                        log: Optional[Callable[[str], None]] = None) -> Any:
-    """登录重试：只对传输层失败重试，凭据错误/业务拒绝立即返回。
+    """登录重试：只对连接超时重试，凭据错误/业务拒绝立即返回。
 
     login() 的既有约定：成功返回结果元组，失败返回 None（Login.main 的语义）。
     - 返回 None（凭据错、学校配置缺失等确定性失败）→ 不重试，立即返回。

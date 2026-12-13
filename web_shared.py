@@ -16,15 +16,37 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from config_store import edit_config, existing_key, file_lock
+from config_store import protect_password, edit_config, existing_key, file_lock
 from task_storage import atomic_json
+from yun_http import SENSITIVE_KEYS, mask_proxy_url
 import yun_route  # 轨迹合成引擎（deform）
 
 CONFIG_PATH = os.path.join(BASE_DIR, "config.ini")
 ROUTES_DIR = os.path.join(BASE_DIR, "examples", "routes")
 MASK = "__MASKED__"          # 返回前端的敏感值占位
 KEEP = "__KEEP__"            # 前端未改动敏感值的回传哨兵
-SENSITIVE_KEYS = {"password", "token", "cipherkey", "cipherkeyencrypted"}
+
+# Only explicitly public fields may be echoed. New keys default to write-only.
+_PUBLIC = {
+    "Yun": frozenset("yun_host school_host publickey platform app_edition school_login_url school_id school_name".split()),
+    "User": frozenset("device_id device_name sys_edition sys_version utc uuid legacy_uuid".split()),
+    "Run": frozenset("exclude_points min_distance allow_overflow_distance single_mileage_min_offset "
+                     "single_mileage_max_offset cadence_min_offset cadence_max_offset split_count "
+                     "min_consume max_consume strides".split()),
+    "Login": frozenset({"username"}),
+}
+
+
+def public_config_value(section, key, value):
+    key = key.lower()
+    if not value:
+        return ""
+    if key == "proxy":
+        return mask_proxy_url(value)
+    if key in SENSITIVE_KEYS or key not in _PUBLIC.get(section, ()):
+        return MASK
+    return value
+
 
 # 面板自产的"发送素材"：work_dir 已被 .gitignore 忽略，不污染仓库。
 SEND_DIR = os.path.join(BASE_DIR, "work_dir", "web_send")
@@ -274,8 +296,8 @@ def read_config_masked(config_path: str = CONFIG_PATH) -> dict:
     cp.read(config_path, encoding="utf-8")
     out = {}
     for sec in cp.sections():
-        out[sec] = {k: (MASK if k.lower() in SENSITIVE_KEYS and cp[sec][k]
-                        else cp[sec][k]) for k in cp[sec]}
+        out[sec] = {k: public_config_value(sec, k, v)
+                    for k, v in cp.items(sec, raw=True)}
     return out
 
 
@@ -290,7 +312,13 @@ def save_config(payload: dict, config_path: str = CONFIG_PATH) -> None:
             for k, v in kv.items():
                 if v in (KEEP, MASK):   # 纵深防御：掩码占位串永远不许落盘
                     continue
-                cp[sec][existing_key(cp, sec, str(k).strip())] = "" if v is None else str(v)
+                key = existing_key(cp, sec, str(k).strip())
+                value = "" if v is None else str(v)
+                if sec == "Login" and key.lower() == "password":
+                    value = protect_password(value)
+                if key.lower() == "proxy" and value == mask_proxy_url(cp.get(sec, key, fallback="")):
+                    continue
+                cp[sec][key] = value
 
 
 

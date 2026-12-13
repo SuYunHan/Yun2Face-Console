@@ -9,6 +9,7 @@ A 阶段修订（评审 2.1.3/2.1.5、§3-A.2/A.4）：
 - 静态样本只证明客户端形态，不证明服务端仍接受固定 cipherKey 或本仓库密钥值（未线上验证）。
 """
 import configparser
+from getpass import getpass
 import json
 import os
 import random
@@ -22,7 +23,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 import yun_http
-from config_store import update_section
+from config_store import edit_config, existing_key, login_password, runtime_config
 import requests
 from yun_http import (
     BusinessException,
@@ -42,7 +43,7 @@ except ImportError:  # 在 tools/ 目录下直接运行时
 class Login():
 
     def main(conf_path=None, transport=None, device_name=None, sys_edition=None,
-             sys_version=None):
+             sys_version=None, *, interactive=True):
         """登录并返回 (token, DeviceId, DeviceName, uuid, sys_edition)。
 
         可选身份覆盖（给 main.py 的自动 token 续期用，语义与配置一致）：
@@ -50,6 +51,8 @@ class Login():
         覆盖值只影响本次请求，不写回配置（"上次用过的身份"由调用方记住）。
         """
         path = conf_path or DEFAULT_CONF
+        if os.path.abspath(path) == DEFAULT_CONF:
+            path = runtime_config(path)
         if not os.path.exists(path):
             print(f"配置文件不存在: {path}")
             return None
@@ -57,30 +60,23 @@ class Login():
         conf = configparser.ConfigParser()
         conf.read(path, encoding='utf-8')
 
-        if 'Login' not in conf.sections():
-            conf.add_section('Login')
-            conf.set('Login', 'username', '')
-            conf.set('Login', 'password', '')
-            update_section(path, "Login", {"username": "", "password": ""})
-
-        if 'school_id' not in conf['Yun']:
-            conf.set('Yun', 'school_id', '100')
-            update_section(path, "Yun", {"school_id": "100"})
-
-        # 读取ini配置（密码只在内存中使用，不打印）
-        username = conf.get('Login', 'username') or input('未找到用户名，请输入用户名：')
-        password = conf.get('Login', 'password') or input('未找到密码，请输入密码：')
+        username = conf.get("Login", "username", fallback="").strip()
+        password = login_password(conf)
+        schoolName = conf.get("Yun", "school_name", fallback="").strip()
+        if interactive:
+            username = username or input("未找到用户名，请输入用户名：").strip()
+            password = password or getpass("未找到密码，请输入密码：")
+            schoolName = schoolName or input("未找到学校名称，请输入学校名称：").strip()
+        if not (username and password and schoolName):
+            print("登录配置不完整，请检查 username / password / school_name")
+            return None
+        if not conf.has_option("Yun", "school_id"):
+            conf.set("Yun", "school_id", "100")
         iniDeviceId = conf.get('User', 'device_id')
         iniDeviceName = conf.get('User', 'device_name')
         iniuuid = conf.get('User', 'uuid')
         iniSysedition = conf.get('User', 'sys_edition')
-        schoolName = conf.get('Yun', 'school_name') or input("未找到学校名称，请输入学校名称：")
-        conf.set('Yun', 'school_Name', schoolName)
-        # 前置校验：没有学校名称就无法定位学校，直接停（避免先花掉目录重试的等待再报错）
-        if not str(schoolName).strip():
-            print("学校名称为空且未输入：请用 tools/getUrl_Id.py 确认学校全称后填入 "
-                  "[Yun] school_name，或确认已配置 school_host/school_id")
-            return None
+        conf.set("Yun", "school_name", schoolName)
         # 目录查询是非必需步骤：通过账号配置的出口节点/覆写代理查询，避免泄漏本机 IP；
         # 查询失败或返回空时，沿用配置里已有的 school_host/school_id。
         login_proxy = yun_http.profile_from_conf(conf).proxy
@@ -94,7 +90,6 @@ class Login():
         if url and scId:
             conf.set('Yun', 'school_host', url)
             conf.set('Yun', 'school_id', str(scId))
-            update_section(path, "Yun", {"school_id": scId, "school_host": url, "school_name": schoolName})
         else:
             fallback_host = conf.get('Yun', 'school_host', fallback='')
             fallback_id = conf.get('Yun', 'school_id', fallback='')
@@ -111,20 +106,12 @@ class Login():
         school_login_url = conf.get('Yun', "school_login_url")
         login_url = join_url(schoolHost, '/login/' + school_login_url)
 
-        if username != conf.get('Login', 'username'):
-            conf.set('Login', 'username', username)
-            update_section(path, "Login", {"username": username})
-        if password != conf.get('Login', 'password'):
-            conf.set('Login', 'password', password)
-            update_section(path, "Login", {"password": password})
-
         # 如果部分配置为空则随机生成
         if iniDeviceId != '':
             DeviceId = iniDeviceId
         else:
             DeviceId = str(random.randint(1000000000000000, 9999999999999999))
             conf.set('User', 'device_id', DeviceId)
-            update_section(path, "User", {"device_id": DeviceId})
         uuid = iniuuid if iniuuid != '' else DeviceId
 
         if iniDeviceName != '':
@@ -135,7 +122,7 @@ class Login():
             print(f"DeviceName 未在配置中写死，沿用上次使用值：{DeviceName}")
         else:
             print('DeviceName为空 请输入希望使用的设备名\n留空则使用默认名')
-            DeviceName = input() or 'Xiaomi'
+            DeviceName = (input() if interactive else '') or 'Xiaomi'
 
         if iniSysedition != '':
             sys_edition = iniSysedition
@@ -148,7 +135,7 @@ class Login():
             print(f"Sys_edition 未在配置中写死，沿用上次使用值：{sys_edition}")
         else:
             print('Sys_edition为空 请输入希望使用的系统版本\n留空则使用14')
-            sys_edition = input() or '14'
+            sys_edition = (input() if interactive else '') or '14'
 
         body = json.dumps({
             "password": password,
@@ -170,20 +157,33 @@ class Login():
                                       absolute_url=login_url, fixed_envelope=True)
         except HttpStatusException as e:
             # 登录失败不跨服务器重放密码（评审 §3-C），报告后交由调用方决定
-            print(f"登录请求失败: {e}")
+            if isinstance(e, yun_http.TransportOutcomeUnknown):
+                if isinstance(e.__cause__, requests.ConnectTimeout):
+                    raise e.__cause__ from None
+                print("登录传输结果未知，未重试")
+            else:
+                print(f"登录请求失败: HTTP {e.status}")
             return None
         except DecodeException as e:
             print(f"登录响应无法解码: {e}")
             return None
 
         if result.get('code') != 200 or 'data' not in result:
-            print("登录失败:", result.get('msg', result))
+            print("登录失败：服务端未接受凭据")
             return None
         token = (result.get('data') or {}).get('token')
         if not token:
             print("登录响应缺少 token")
             return None
 
+        # Never change credentials, directory metadata or device IDs on rejection.
+        if (url and scId) or not iniDeviceId:
+            with edit_config(path) as stored:
+                if url and scId:
+                    for key in ("school_id", "school_host", "school_name"):
+                        stored["Yun"][existing_key(stored, "Yun", key)] = conf["Yun"][key]
+                if not iniDeviceId:
+                    stored["User"][existing_key(stored, "User", "device_id")] = DeviceId
         print("登录成功，本次登录获得的token为：" + mask_secret(token)
               + "  本次使用的uuid为：" + mask_secret(uuid))
         print("!请注意! 使用脚本登录后会导致手机客户端登录失效\n请尽量减少手机登录次数，避免被识别为多设备登录代跑")
