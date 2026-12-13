@@ -34,6 +34,10 @@ const $ = id => elements[id] ??= new Element();
 const requests = [];
 const context = vm.createContext({
   assert, $, requests, setSelectedScheduleDays: () => {},
+  MAP_SYSTEM: {config: {provider: 'amap', map_type: 'normal', amap_key: 'old'}},
+  localStorage: {saved: null, setItem(k, v) { this.saved = v; }},
+  renderConfigHint() {}, previewCmd() {}, renderDetectOptions() {}, escHtml: x => x,
+  R: { projects: [], photos: [], projectRevision: 0, folderRevision: 0, loadRevision: 0 },
   S: {student: 'A', revision: 0}, SCH: {revision: 0}, log: () => {}, loadStudents: async () => {}, loadImages: async () => {},
   document: {createElement: tag => new Element(tag), querySelectorAll: () => $('configForm').inputs()},
   api: (url, body) => new Promise((resolve, reject) => requests.push({url, body, resolve, reject})),
@@ -42,6 +46,9 @@ const tested = between('async function selectStudent(', '/* --------------------
   + between('let statisticsRevision', 'function setResult(')
   + between('function readUpload(', 'async function newStudent(')
   + between('async function loadSchedulePhotos(', 'function renderScheduleOrphans(')
+  + between('async function onProjectChange()', 'function projectConfigPath()')
+  + between('function onMapTypeChanged(', 'const ROUTE =')
+  + between('async function saveMapConfig()', 'async function testCurrentMapProvider()')
   + between('const CONTROL_CONFIG', 'function escHtml');
 const watchdog = setTimeout(() => { console.error('unsettled UI test'); process.exitCode = 1; }, 2000);
 vm.runInContext(tested + process.argv[2], context)
@@ -174,4 +181,72 @@ def test_password_is_hidden_cleared_after_save_and_preserved_when_blank():
         assert.equal(requests[2].body.config.Login.password, '__KEEP__');
         requests[2].resolve({ok: true});
         await again;
+    """)
+
+
+def test_config_edits_send_the_last_acknowledged_version():
+    _run_js(r"""
+        const read = loadControlConfig();
+        requests[0].resolve({config: {User: {device_name: 'fixture'}}, version: 'one'});
+        await read;
+        const first = saveControlConfig();
+        assert.equal(requests[1].body.version, 'one');
+        requests[1].resolve({ok: true, version: 'two'});
+        await first;
+        const second = saveControlConfig();
+        assert.equal(requests[2].body.version, 'two');
+        requests[2].reject(new Error('配置已变更'));
+        await second;
+        assert.match($('configStatus').textContent, /配置已变更/);
+    """)
+
+
+def test_run_switch_drops_stale_photos_and_task_lists():
+    _run_js(r"""
+        R.projects = ['A','B'].map(student => ({student, path: student,
+                      task_dirs: [{name: 'tasks_' + student, files: 1}]}));
+        $('rProject').value = '0';
+        const a = onProjectChange();
+        $('rMode').value = 'real';
+        $('rSaveToken').checked = true;
+        $('rPhoto').value = '0';
+        $('rProject').value = '1';
+        const b = onProjectChange();
+        assert.equal($('rMode').value, 'dry');
+        assert.equal($('rSaveToken').checked, false);
+        assert.equal($('rPhoto').value, '');
+        for (const account of ['B','A']) {
+          const rows = requests.filter(r => r.url.includes('=' + account));
+          assert.equal(rows.length, 2);
+          for (const r of rows) r.resolve({images: [{name: account + '.jpg', stem: account,
+            annotation: {state: 'ok'}}], tasks: [{file: account + '.json'}]});
+          await (account === 'B' ? b : a);
+        }
+        assert.equal(R.project.student, 'B');
+        assert.equal(R.photos.length, 1);
+        assert.equal(R.photos[0].student, 'B');
+        assert.match($('rTask').innerHTML, /B.json/);
+        assert.doesNotMatch($('rTask').innerHTML, /A.json/);
+        const changing = onFolderChange();
+        assert.equal($('rTask').disabled, true);
+        requests.at(-1).reject(new Error('simulated'));
+        await changing;
+        assert.equal($('rTask').disabled, true);
+        assert.doesNotMatch($('rTask').innerHTML, /B.json/);
+    """)
+
+
+def test_failed_map_save_never_publishes_pending_keys():
+    _run_js(r"""
+        $('cfg_amap_key').value = 'new-demo';
+        const save = saveMapConfig();
+        requests[0].reject(new Error('disk'));
+        await save;
+        assert.equal(localStorage.saved, null);
+        assert.equal(MAP_SYSTEM.config.amap_key, 'old');
+        const ok = saveMapConfig();
+        requests[1].resolve({ok:true, config: requests[1].body.config});
+        await ok;
+        assert.equal(MAP_SYSTEM.config.amap_key, 'new-demo');
+        assert.doesNotMatch(localStorage.saved || '', /new-demo/);
     """)

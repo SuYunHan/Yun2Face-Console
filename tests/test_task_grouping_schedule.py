@@ -177,8 +177,8 @@ def test_schedule_step_and_run_now_records_last_task_file(schedule_store, monkey
     assert fired[0]["task_file"] == item["last_task_file"]
 
     # 触发定时步进
-    item["next_run"] = 1000.0
-    web_app._schedule_step(now=1010.0)
+    # 保持原来延迟 10 秒的场景，使用该任务自己的 07:30 计划点。
+    web_app._schedule_step(now=item["next_run"] + 10)
     assert len(fired) == 2
     assert item["last_task_file"] in MALE_FILES
     assert fired[1]["task_file"] == item["last_task_file"]

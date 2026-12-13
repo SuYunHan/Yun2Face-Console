@@ -36,7 +36,8 @@ if os.name == "nt" and os.path.isdir(_LIB) and _LIB not in sys.path:
 
 import console_access as access
 import core  # noqa: E402
-from config_store import edit_config, existing_key, protect_password, runtime_config, save_identity
+from config_store import (ConfigConflict, ConfigDataError, edit_config, existing_key,
+                          protect_password, runtime_config, save_identity)
 from task_storage import atomic_json, atomic_write, staged_file, publish
 import face_check  # noqa: E402
 import node_manager  # noqa: E402
@@ -400,7 +401,7 @@ def _main_argv(opts: Dict[str, Any]) -> List[str]:
     proj = os.path.abspath(CFG["project"])
     argv = [_python_exe(), "-X", "utf8", os.path.join(proj, "main.py")]
     argv += ["-f", os.path.abspath(opts["config"])]
-    if opts.get("mode") == "dry":
+    if opts.get("mode") != "real":
         argv += ["--dry-run", "--dry-home", os.path.abspath(CFG["dry_home"])]
     else:
         argv += ["-a"]
@@ -422,7 +423,7 @@ def _main_argv(opts: Dict[str, Any]) -> List[str]:
             raise ValueError(f"该照片还没有标注文件: {det}（先在『人脸素材』页生成标注）")
         argv += ["--face-detection", det]
 
-    if opts.get("mode") != "dry":
+    if opts.get("mode") == "real":
         argv += ["--login-retries", "2", "--login-retry-delay", "3"]
         if opts.get("save_token", True) is True:  # Old plans predate the checkbox.
             argv.append("--reauth-save-token")
@@ -569,6 +570,13 @@ def start_run(opts: Dict[str, Any]) -> Dict[str, Any]:
 
     with _LOCK:
         opts = access.bind_account(opts, CFG["config_root"], _safe_name)
+        opts.setdefault("mode", "dry")
+        if opts["mode"] == "real" and any(
+                run.get("status") == "running" and run.get("mode") == "real" and
+                (run.get("student") == opts["student"] or
+                 os.path.normcase(run.get("config") or "") == os.path.normcase(opts["config"]))
+                for run in RUNS.values()):
+            raise ValueError("该学号已有真实任务运行中，未重复启动")
         account_dir = opts["project"]
         proj = os.path.abspath(CFG["project"])
         if not os.path.isfile(os.path.join(proj, "main.py")):
@@ -583,7 +591,7 @@ def start_run(opts: Dict[str, Any]) -> Dict[str, Any]:
         identity = None
         proxy_override: Optional[str] = None
         failover_from = ""
-        if opts.get("mode") != "dry":
+        if opts.get("mode") == "real":
             renewal = ensure_real_credentials(cfgp, save_token=opts.get("save_token", True) is True)
             if renewal.get("probe_error"):
                 raise ValueError("凭据预检未完成，未启动任务：" + renewal["probe_error"])
@@ -660,7 +668,7 @@ def start_run(opts: Dict[str, Any]) -> Dict[str, Any]:
         RUNS[run_id] = {
             "id": run_id, "argv": argv, "proc": proc, "lines": [],
             "status": "running", "started": time.time(), "ended": None,
-            "returncode": None, "mode": opts.get("mode", "real"),
+            "returncode": None, "mode": opts["mode"],
             "task_file": effective_task_file, "task_group": norm_group or None,
             "task_folder": folder,
             "config": cfgp, "project": os.path.basename(account_dir),
@@ -831,26 +839,55 @@ def _load_schedules() -> None:
         for sid, item in loaded.items():
             if not isinstance(item, dict) or item.get("id") != sid:
                 raise ValueError(f"定时任务 {sid} 结构无效")
-            _clean_schedule_options(item.get("options"))
+            options = _clean_schedule_options(item.get("options"))
+            options.setdefault("mode", "dry")
+            if options != item.get("options"):
+                item["options"] = options
+                changed = True
+            if not isinstance(item.get("dispatch_pending", False), bool):
+                raise ValueError("定时任务预约状态无效")
+            if type(item.get("skipped_count", 0)) is not int or item.get("skipped_count", 0) < 0:
+                raise ValueError("定时任务跳过次数无效")
             if not isinstance(item.get("enabled", True), bool):
                 raise ValueError(f"定时任务 {sid} 启用状态无效")
-            for key in ("next_run", "retry_at"):
+            if item.get("last_run") is not None and not isinstance(item["last_run"], str):
+                raise ValueError("定时任务运行编号无效")
+            for key in ("created", "next_run", "retry_at"):
+                if key == "created" and key in item and item[key] is None:
+                    raise ValueError("任务创建时间为空")
                 if key in item and item[key] is not None:
-                    stamp = float(item[key])
+                    if isinstance(item[key], bool):
+                        raise ValueError("定时任务时间不能为布尔值")
+                    try:
+                        stamp = float(item[key])
+                    except (TypeError, ValueError, OverflowError) as exc:
+                        raise ValueError("定时任务时间格式无效") from exc
                     if not math.isfinite(stamp):
                         raise ValueError(f"定时任务 {sid} 的时间无效")
                     item[key] = stamp
-            if not item.get("time_of_day"):
+            if "time_of_day" not in item:
                 item["time_of_day"] = "07:30"
                 changed = True
-            _validate_time_of_day(item["time_of_day"])
-            if not item.get("days_of_week"):
+            if not isinstance(item["time_of_day"], str):
+                raise ValueError("定时任务时间必须为字符串")
+            item["time_of_day"] = _validate_time_of_day(item["time_of_day"])
+            if "days_of_week" not in item:
                 item["days_of_week"] = list(range(1, 8))
                 changed = True
-            _normalize_days_of_week(item["days_of_week"])
+            days = _normalize_days_of_week(item["days_of_week"], strict=True)
+            if days != item["days_of_week"]:
+                item["days_of_week"] = days
+                changed = True
             if item.pop("dispatch_pending", False):
                 item["enabled"] = False
                 item["last_error"] = "上次启动结果未确认，已暂停，请核对记录后再启用"
+                item.pop("retry_at", None)
+                changed = True
+            if item.get("retry_at") is not None and (
+                    not _schedule_next_run_matches(item) or
+                    not item["next_run"] < item["retry_at"] <= _schedule_retry_deadline(item, item["next_run"])):
+                item["enabled"] = False
+                item["last_error"] = "重试时间不在原计划窗口，已暂停，请核对后再启用"
                 item.pop("retry_at", None)
                 changed = True
             if not _schedule_next_run_matches(item):
@@ -887,7 +924,7 @@ def list_schedules() -> List[Dict[str, Any]]:
 
 def _validate_time_of_day(value, default: str = "07:00-08:00") -> str:
     """校验每天运行时间或运行时间范围，返回规范化的字符串（HH:MM 或 HH:MM-HH:MM）。"""
-    raw = str(value or default).strip()
+    raw = str(default if value is None else value).strip()
     # 1. 尝试匹配时间范围格式：HH:MM-HH:MM 或 HH:MM~HH:MM
     m_range = re.fullmatch(r"(\d{1,2}):(\d{1,2})\s*[-~至到]\s*(\d{1,2}):(\d{1,2})", raw)
     if m_range:
@@ -907,8 +944,10 @@ def _validate_time_of_day(value, default: str = "07:00-08:00") -> str:
     raise ValueError(f"每天运行时间格式应为 HH:MM 或 HH:MM-HH:MM，收到: {raw!r}")
 
 
-def _normalize_days_of_week(raw: Any) -> List[int]:
+def _normalize_days_of_week(raw: Any, *, strict: bool = False) -> List[int]:
     """将每周运行日规范化为 1~7 升序整数列表（1=周一, ..., 7=周日）。默认为每天 [1..7]。"""
+    if strict and (raw is None or raw == "" or isinstance(raw, (list, tuple, set)) and not raw):
+        raise ValueError("请至少选择一个有效运行日")
     if raw is None or raw == "":
         return [1, 2, 3, 4, 5, 6, 7]
     if isinstance(raw, str):
@@ -927,6 +966,9 @@ def _normalize_days_of_week(raw: Any) -> List[int]:
 
     res = set()
     for tok in tokens:
+        if strict and not ((type(tok) is int and 0 <= tok <= 7) or
+                           (isinstance(tok, str) and re.fullmatch("[0-7]", tok.strip()))):
+            raise ValueError("运行日必须为 1 至 7，兼容 0 表示周日")
         try:
             val = int(tok)
             if 1 <= val <= 7:
@@ -945,9 +987,15 @@ def _clean_schedule_options(raw) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("定时任务选项(options)必须是对象")
     options = dict(raw)
-    mode = options.get("mode")
-    if mode is not None and mode not in ("dry", "real"):
-        raise ValueError(f"未知运行模式: {mode!r}")
+    if "mode" in options and options["mode"] not in ("dry", "real"):
+        raise ValueError("运行模式必须是 dry 或 real")
+    for field in ("save_token", "drift"):
+        if field in options and not isinstance(options[field], bool):
+            raise ValueError(f"{field} 必须为布尔值")
+    for field in ("config", "student", "face_student", "face_photo", "face_stem",
+                  "task_folder", "task_file", "task_group"):
+        if options.get(field) is not None and not isinstance(options[field], str):
+            raise ValueError(f"{field} 必须为字符串")
     if "task_group" in options and options.get("task_group") not in (None, ""):
         norm_group = task_tools.normalize_task_group(options.get("task_group"))
         if not norm_group:
@@ -979,19 +1027,27 @@ def _schedule_run_options(options: Dict[str, Any]) -> Dict[str, Any]:
     return opts
 
 
+def _plan_enabled(value):
+    if not isinstance(value, bool):
+        raise ValueError("enabled 必须为布尔值")
+    return value
+
+
 def create_schedule(body: Dict[str, Any]) -> Dict[str, Any]:
     """新建定时任务（保存到 SCHEDULES 并落盘）。"""
     with SCHEDULE_LOCK:
         now = time.time()
         sid = f"s{next(_SCHEDULE_SEQ)}"
         tod = _validate_time_of_day(body.get("time_of_day"))
-        dow = _normalize_days_of_week(body.get("days_of_week"))
+        dow = _normalize_days_of_week(body.get("days_of_week"), strict="days_of_week" in body)
+        options = _clean_schedule_options(body.get("options"))
+        options.setdefault("mode", "dry")
         name = str(body.get("name") or "").strip()[:80] or sid
         item = {
             "id": sid, "name": name, "time_of_day": tod, "days_of_week": dow,
-            "enabled": bool(body.get("enabled", True)), "created": now,
+            "enabled": _plan_enabled(body.get("enabled", True)), "created": now,
             "next_run": _next_daily(tod, now, days_of_week=dow),
-            "options": _clean_schedule_options(body.get("options")),
+            "options": options,
             "last_run": None, "last_started": None, "last_error": "",
         }
         return _store_schedule(item)
@@ -1018,7 +1074,7 @@ def update_schedule(body: Dict[str, Any]) -> Dict[str, Any]:
             tod = _validate_time_of_day(body.get("time_of_day"))
             item["time_of_day"] = tod
         if dow_changed:
-            item["days_of_week"] = _normalize_days_of_week(body.get("days_of_week"))
+            item["days_of_week"] = _normalize_days_of_week(body.get("days_of_week"), strict=True)
 
         if tod_changed or dow_changed:
             _refresh_next_run(item, now)
@@ -1027,12 +1083,17 @@ def update_schedule(body: Dict[str, Any]) -> Dict[str, Any]:
             if current <= 0 or now - current > SCHEDULE_GRACE_SEC:
                 _refresh_next_run(item, now)
         if "enabled" in body:
-            item["enabled"] = bool(body.get("enabled"))
+            item["enabled"] = _plan_enabled(body["enabled"])
             if item["enabled"] and not original.get("enabled", True):
                 _refresh_next_run(item, now)
         if "options" in body:
             merged = dict(item.get("options") or {})
+            old_student = merged.get("student")
             merged.update(_clean_schedule_options(body.get("options")))
+            if old_student and merged.get("student") != old_student:
+                raise ValueError("不可将已有定时任务转给其他学号，请新建任务")
+            if merged.get("student") and merged.get("face_student") not in (None, "", merged["student"]):
+                raise ValueError("人脸素材必须属于当前学号")
             item["options"] = merged
         item["last_error"] = ""
         item["updated"] = now
@@ -1055,7 +1116,7 @@ def set_schedule_enabled(sid: str, enabled: bool) -> Dict[str, Any]:
     重新启用会把过期的真实任务立刻触发一次。
     """
     with SCHEDULE_LOCK:
-        item = dict(_schedule_for_edit(sid), enabled=bool(enabled))
+        item = dict(_schedule_for_edit(sid), enabled=_plan_enabled(enabled))
         if enabled:
             _refresh_next_run(item)
             item["last_error"] = ""
@@ -1107,11 +1168,15 @@ def _dispatch(item, when, clock, *, manual=False):
                 updated["last_fired"] = when
                 _refresh_next_run(updated, clock(), advance=True)
         else:
-            updated["last_error"] = str(error)[:300]
+            transient = isinstance(error, OSError) and not isinstance(
+                error, (FileNotFoundError, PermissionError, ConnectionError, TimeoutError))
+            updated["last_error"] = ("启动失败：系统或存储异常" if transient else
+                                     "启动失败：请核对账号、配置和任务状态，本次不再重试")
+            app.logger.warning("定时任务 %s 启动失败 [%s]", item["id"], type(error).__name__)
             if not manual:
                 failed = clock()
                 retry = failed + SCHEDULE_RETRY_SEC
-                if retry <= _schedule_retry_deadline(item, item["next_run"]):
+                if transient and retry <= _schedule_retry_deadline(item, item["next_run"]):
                     updated["retry_at"] = retry
                 else:
                     _refresh_next_run(updated, failed, advance=True)
@@ -1159,8 +1224,8 @@ def _schedule_step(now: float | None = None, *, stagger: float = 0.0) -> int:
             when = clock()
             if max(planned, retry_at) > when or _running(item):
                 continue
-            deadline = (_schedule_retry_deadline(item, planned) if retry_at
-                        else planned + SCHEDULE_GRACE_SEC)
+            # A delayed first tick is subject to the same day/window boundary as retries.
+            deadline = _schedule_retry_deadline(item, planned)
         if when <= deadline and pause and stagger > 0:
             time.sleep(stagger)
             pause = False
@@ -1170,6 +1235,8 @@ def _schedule_step(now: float | None = None, *, stagger: float = 0.0) -> int:
                     or float(item.get("retry_at") or 0) != retry_at or _running(item)):
                 continue
             when = clock()
+            if when < max(planned, retry_at):
+                continue  # The clock may have moved backwards during staggering.
             if when > deadline:
                 skipped = dict(item, last_skipped=when, skipped_count=int(item.get("skipped_count") or 0) + 1)
                 _refresh_next_run(skipped, when, advance=True)
@@ -1311,7 +1378,8 @@ def _schedule_occurrence(item: Dict[str, Any], planned: float) -> Optional[tuple
 def _schedule_retry_deadline(item: Dict[str, Any], planned: float) -> float:
     occurrence = _schedule_occurrence(item, planned)
     if occurrence is None:
-        return planned
+        # A stale point outside its day/window must not dispatch even on the exact tick.
+        return float("-inf")
     start, end = occurrence
     if start == end:
         # 单点时间允许在当天宽限内重试；不顺延到未获授权的日期。
@@ -2160,15 +2228,34 @@ def control_config(student: str = "") -> dict:
     return route_web.read_config_masked(_control_config_path(student))
 
 
-def save_control_config(payload: dict, student: str = "") -> None:
+def _validate_config_patch(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("config 必须是对象")
+    for section, fields in payload.items():
+        if not isinstance(section, str) or not re.fullmatch(r"[\w.-]+", section) or section.lower() == "default":
+            raise ValueError("配置节名称无效")
+        if not isinstance(fields, dict):
+            raise ValueError("配置节必须是对象")
+        names = set()
+        for key, value in fields.items():
+            if not isinstance(key, str) or not re.fullmatch(r"[\w.-]+", key) or key.lower() in names:
+                raise ValueError("配置键无效或重复")
+            names.add(key.lower())
+            if value is not None and not isinstance(value, (str, int, float, bool)):
+                raise ValueError("配置值必须为标量")
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError("配置数值无效")
+
+
+def save_control_config(payload: dict, student: str = "", *, expected_version=None) -> str:
+    _validate_config_patch(payload)
     path = _control_config_path(student)
-    with edit_config(path) as cp:
-        for sec, kv in (payload or {}).items():
-            if not sec or sec.lower() == "default":
-                continue
+    result = {}
+    with edit_config(path, expected_version=expected_version, version_out=result) as cp:
+        for sec, kv in payload.items():
             if not cp.has_section(sec):
                 cp.add_section(sec)
-            for key, value in (kv or {}).items():
+            for key, value in kv.items():
                 if value in (route_web.KEEP, route_web.MASK):
                     continue
                 k_str = existing_key(cp, sec, str(key).strip())
@@ -2181,7 +2268,11 @@ def save_control_config(payload: dict, student: str = "") -> None:
                         continue
                     if v_str.strip():
                         v_str = node_manager.normalize_proxy(v_str)
-                cp[sec][k_str] = v_str
+                try:
+                    cp[sec][k_str] = v_str
+                except ValueError as exc:
+                    raise ValueError("配置值格式无效，未保存") from exc
+    return result["version"]
 
 
 # ---------------------------------------------------------------- HTTP
@@ -2209,6 +2300,16 @@ def _http_error(exc):
     response.set_data(app.json.dumps({"ok": False, "error": exc.description}))
     response.mimetype = "application/json"
     return response
+
+
+@app.errorhandler(ConfigConflict)
+def _stale_config(exc):
+    return _err(exc, 409)
+
+
+@app.errorhandler(ConfigDataError)
+def _broken_config(exc):
+    return _err(exc, 500)
 
 
 @app.errorhandler(ValueError)
@@ -2251,13 +2352,18 @@ def _request_json():
     return body
 
 
+def _query_error(message, exc):
+    app.logger.warning("%s [%s]", message, type(exc).__name__)
+    return _err(message + "，请检查账号配置和服务状态", 502)
+
+
 @app.get("/api/history/terms")
 def api_get_history_terms():
     student = request.args.get("student", "")
     try:
         return jsonify({"ok": True, "student": student, "terms": history_terms(student)})
     except Exception as exc:
-        return _err(f"获取学期失败：{type(exc).__name__}: {exc}", 502)
+        return _query_error("获取学期失败", exc)
 
 
 @app.get("/api/history/runs")
@@ -2267,7 +2373,7 @@ def api_get_history_runs():
     try:
         return jsonify(ok=True, student=student, table=table, runs=history_runs(student, table))
     except Exception as exc:
-        return _err(f"获取历史记录失败：{type(exc).__name__}: {exc}", 502)
+        return _query_error("获取历史记录失败", exc)
 
 
 @app.get("/api/history/detail")
@@ -2278,7 +2384,7 @@ def api_get_history_detail():
     try:
         return jsonify({"ok": True, **history_detail(student, table, record_id)})
     except Exception as exc:
-        return _err(f"获取历史详情失败：{type(exc).__name__}: {exc}", 502)
+        return _query_error("获取历史详情失败", exc)
 
 
 @app.get("/api/statistics")
@@ -2289,14 +2395,15 @@ def api_get_statistics():
     try:
         return jsonify({"ok": True, **fetch_student_statistics(student)})
     except Exception as exc:  # noqa: BLE001
-        return _err(f"统计获取失败：{type(exc).__name__}: {exc}", 502)
+        return _query_error("统计获取失败", exc)
 
 
 @app.get("/api/control-config")
 def api_get_control_config():
     student = request.args.get("student", "")
-    return jsonify(ok=True, student=student, path=_control_config_path(student),
-                   config=control_config(student))
+    path = _control_config_path(student)
+    config, version = route_web.read_config_snapshot(path)
+    return jsonify(ok=True, student=student, path=path, config=config, version=version)
 
 
 def _account_schedule_counts() -> Dict[str, int]:
@@ -2474,23 +2581,22 @@ def api_get_annotation():
 @app.post("/api/control-config")
 def api_post_control_config():
     body = _request_json()
-    try:
-        student = str(body.get("student") or "")
-        save_control_config(body.get("config") or {}, student)
-        return jsonify(ok=True, student=student, path=_control_config_path(student))
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
+    student = body.get("student", "")
+    if not isinstance(student, str):
+        raise ValueError("学号必须为字符串")
+    if "version" in body and not isinstance(body["version"], str):
+        raise ValueError("配置版本无效")
+    version = save_control_config(body.get("config"), student, expected_version=body.get("version"))
+    return jsonify(ok=True, student=student, path=_control_config_path(student), version=version)
 
 
 @app.post("/api/map-config")
 def api_post_map_config():
     body = _request_json()
-    try:
-        payload = body.get("config") if isinstance(body.get("config"), dict) else body
-        cfg = route_web.save_map_config(payload or {}, HERE)
-        return jsonify({"ok": True, "config": cfg})
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
+    payload = body.get("config", body)
+    if not isinstance(payload, dict):
+        raise ValueError("地图配置必须是对象")
+    return jsonify(ok=True, config=route_web.save_map_config(payload, HERE))
 
 
 @app.post("/api/nodes")
@@ -2582,6 +2688,9 @@ def api_post_history_save():
 def api_post_runs():
     body = _request_json()
     act = body.get("action")
+    if act == "start":
+        body = _clean_schedule_options(body)
+        body.setdefault("mode", "dry")
     if act in ("start", "login"):
         body = access.bind_account(body, CFG["config_root"], _safe_name)
         body.setdefault("save_token", False)
@@ -2608,31 +2717,32 @@ def api_post_schedules():
         return _err(app.config["SCHEDULE_STORE_ERROR"], 503)
     body = _request_json()
     act = body.get("action")
-    if act in ("create", "update") and "options" in body:
-        options = _clean_schedule_options(body["options"])
-        if "config" in options or "student" in options:
-            options = access.bind_account(options, CFG["config_root"], _safe_name)
-        if act == "create":
-            options.setdefault("save_token", False)
-        body["options"] = options
-    if act == "create":
-        try:
-            item = create_schedule(body)
-        except ValueError as exc:
-            return _err(str(exc))
-        return jsonify({"ok": True, "schedule": item})
-    if act == "update":
-        try:
-            item = update_schedule(body)
-        except KeyError:
-            return _err("定时任务不存在", 404)
-        except ValueError as exc:
-            return _err(str(exc))
-        return jsonify({"ok": True, "schedule": item})
+    if act in ("create", "update"):
+        # Serialize binding + durable publication with account rename/delete.
+        # Never hold either lock while dispatching a run.
+        with SCHEDULE_LOCK:
+            if "time_of_day" in body and not isinstance(body["time_of_day"], str):
+                raise ValueError("运行时间必须为字符串")
+            if act == "create" or "options" in body:
+                if not isinstance(body.get("options"), dict):
+                    raise ValueError("定时任务需要账号选项")
+                options = _clean_schedule_options(body["options"])
+                if act == "create" or "config" in options or "student" in options:
+                    options = access.bind_account(options, CFG["config_root"], _safe_name)
+                if act == "create":
+                    options.setdefault("save_token", False)
+                body["options"] = options
+            if act == "create":
+                item = create_schedule(body)
+            else:
+                if str(body.get("id") or "") not in SCHEDULES:
+                    return _err("定时任务不存在", 404)
+                item = update_schedule(body)
+            return jsonify(ok=True, schedule=item)
     if act == "toggle":
         sid = str(body.get("id") or "")
         try:
-            item = set_schedule_enabled(sid, bool(body.get("enabled")))
+            item = set_schedule_enabled(sid, body.get("enabled"))
         except KeyError:
             return _err("定时任务不存在", 404)
         return jsonify({"ok": True, "schedule": item})

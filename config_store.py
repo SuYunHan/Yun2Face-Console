@@ -1,5 +1,6 @@
 """Read-modify-write INI transactions shared by the console and CLI."""
 import configparser
+import hmac
 import io
 import os
 import threading
@@ -8,6 +9,23 @@ from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
 from task_storage import atomic_write, publish, staged_file
+
+# A restart deliberately invalidates open forms; no raw hash of credentials is exposed.
+_VERSION_KEY = os.urandom(32)
+
+
+class ConfigConflict(ValueError):
+    """The file changed since this console form was loaded."""
+
+
+class ConfigDataError(Exception):
+    """A persisted config cannot be safely read."""
+
+
+def config_version(path, data):
+    name = os.fsencode(os.path.normcase(str(Path(path).resolve())))
+    return hmac.digest(_VERSION_KEY, name + b"\0" + data, "sha256").hex()
+
 
 _PASSWORD_PREFIX = "fernet:v1:"
 _KEY_PATH = Path(__file__).resolve().parent / "web_data" / "private" / "login.key"
@@ -107,16 +125,22 @@ def file_lock(path):
 
 
 @contextmanager
-def edit_config(path):
+def edit_config(path, *, expected_version=None, version_out=None):
     path = Path(path).resolve(strict=True)
     if path.name.lower().endswith(".example.ini"):
         raise ValueError("示例配置只读，请使用本地 config.ini")
     with file_lock(path):
         original = path.read_bytes()
+        version = config_version(path, original)
+        if expected_version is not None and expected_version != version:
+            raise ConfigConflict("配置已变更，请重新读取后再保存")
         cp = configparser.ConfigParser()
         cp.optionxform = str
         try:
             cp.read_string(original.decode("utf-8-sig"))
+        except (UnicodeError, configparser.Error) as exc:
+            raise ConfigDataError("原配置格式异常，未覆盖") from exc
+        try:
             if not cp.sections():
                 raise ValueError("配置文件为空，未覆盖")
             before = {s: dict(cp.items(s, raw=True)) for s in cp.sections()}
@@ -125,6 +149,8 @@ def edit_config(path):
             yield cp
             _protect_legacy(cp)
             if before == {s: dict(cp.items(s, raw=True)) for s in cp.sections()}:
+                if version_out is not None:
+                    version_out["version"] = version
                 return
             data = _serialize(cp)
             # Readers are case-insensitive. Reject ambiguous duplicate keys.
@@ -133,6 +159,8 @@ def edit_config(path):
             raise ValueError("配置格式无效，未覆盖原文件") from exc
         atomic_write(str(path) + ".bak", original)
         atomic_write(path, data)
+        if version_out is not None:
+            version_out["version"] = config_version(path, data)
 
 
 def existing_key(cp, section, name):
