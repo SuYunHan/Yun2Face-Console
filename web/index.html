@@ -1089,6 +1089,20 @@ button.rungroup-toggle:active {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
+  align-items: stretch;
+}
+.history-list {
+  display: flex;
+  flex-direction: column;
+  height: 0;
+  min-height: 100%;
+}
+.history-list h4 { flex: 0 0 auto; }
+.history-list #historyRuns {
+  flex: 1 1 0;
+  min-height: 0;
+  max-height: none;
+  overflow: auto;
 }
 .history-list table { font-size: 12px; min-width: 340px; }
 .history-preview pre {
@@ -1315,6 +1329,8 @@ img.zoom {
 
 @media (max-width: 1120px) {
   .rungrid, .history-layout, .routegrid { grid-template-columns: minmax(0, 1fr); }
+  .history-list { height: auto; min-height: 0; }
+  .history-list #historyRuns { flex: none; max-height: 500px; }
   .kv-pairs { grid-template-columns: fit-content(40%) minmax(0, 1fr); }
   .runitem { flex-wrap: wrap; }
   .run-actions { flex-basis: 100%; }
