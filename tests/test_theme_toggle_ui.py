@@ -20,3 +20,13 @@ def test_theme_toggle_markup_and_script():
     assert "function updateThemeUI()" in source
     assert "function initTheme()" in source
     assert "color-scheme" in source
+
+
+def test_dark_terminal_blocks_define_high_contrast_foreground_in_light_mode():
+    html = (Path(__file__).parents[1] / "web" / "index.html").read_text(encoding="utf-8")
+    assert "--fg-terminal:" in html
+    for selector in (".history-preview pre {", ".runlog {"):
+        start = html.index(selector)
+        block = html[start:html.index("}", start)]
+        assert "background: var(--bg-terminal);" in block
+        assert "color: var(--fg-terminal);" in block

@@ -39,6 +39,7 @@ try {
   --bg-input: light-dark(#ffffff, rgba(12, 17, 28, 0.75));
   --bg-input-focus: light-dark(#ffffff, rgba(15, 22, 38, 0.95));
   --bg-terminal: #07090e;
+  --fg-terminal: #e2e8f0;
   --bg-th: light-dark(#f8fafc, rgba(15, 21, 35, 0.8));
   --btn-bg: light-dark(#ffffff, rgba(255, 255, 255, 0.05));
   --btn-hover-bg: light-dark(#f1f5f9, rgba(255, 255, 255, 0.1));
@@ -847,6 +848,7 @@ button.rungroup-toggle:active {
 /* 运行日志输出窗口 */
 .runlog {
   background: var(--bg-terminal);
+  color: var(--fg-terminal);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 12px 14px;
@@ -1095,11 +1097,13 @@ button.rungroup-toggle:active {
   max-height: 330px;
   overflow: auto;
   background: var(--bg-terminal);
+  color: var(--fg-terminal);
   border: 1px solid var(--border);
   padding: 10px;
   border-radius: var(--radius-sm);
   font-family: var(--font-mono);
   font-size: 12px;
+  line-height: 1.55;
 }
 
 /* 项目配置卡片 */
