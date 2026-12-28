@@ -209,8 +209,51 @@ def test_watcher_uses_drained_output_not_just_exit_code(sandbox):
     proc = Mock()
     proc.wait.return_value = 0
     reader = Mock()
-    run = {"id": "r1", "mode": "dry", "proc": proc, "started": time.time(), "lines": []}
+    run = {"id": "r1", "mode": "dry", "proc": proc, "started": time.time(), "lines": [], "argv": []}
     w.RUNS["r1"] = run
     reader.join.side_effect = lambda: run["lines"].append("[停止] test")
     w._watcher("r1", reader)
     assert run["status"] == "stopped"
+    verdict = "运行按策略停止，具体原因见运行输出"
+    assert w.run_view("r1")["verdict"] == verdict
+    assert w.list_runs()[0]["verdict"] == verdict
+    assert w._read_run_file(run["_store_path"])["r1"]["verdict"] == verdict
+
+
+_UNKNOWN_HINT = "[失败] 请求结果可能未定（状态未知），不要盲目重发；请先查询服务端记录再决定。"
+_TRACEBACK = "Traceback (most recent call last):"
+
+
+@pytest.mark.parametrize("rc,lines,manual,status,reason", [
+    (1, ["[失败] 本地读取错误"], False, "failed", "运行报错"),
+    (1, ["[失败] HTTP -1 @ https://example.test: timeout", _UNKNOWN_HINT],
+     False, "failed", "网络传输失败，请求结果未确认"),
+    (1, ["[失败] HTTP 503 @ https://example.test: unavailable", _UNKNOWN_HINT],
+     False, "failed", "收到 HTTP 503，请求结果未确认"),
+    (1, ["[失败] 响应不是 JSON 对象", _UNKNOWN_HINT],
+     False, "failed", "响应无法解析或内容不符合预期"),
+    (1, [_UNKNOWN_HINT], False, "failed", "请求结果未确认，日志未保留具体错误"),
+    (1, ["[失败] 照片源预检失败：文件不可读"], False, "failed", "人脸照片未通过本地预检"),
+    (1, ["[失败] 视频源预检失败：文件不可读"], False, "failed", "视频未通过本地预检"),
+    (1, ["[业务拒绝] 业务错误", "[业务拒绝] 请先查记录"], False, "stopped", "服务端明确拒绝"),
+    (1, ["[人脸停止] 核验未确认"], False, "stopped", "人脸核验未确认"),
+    (1, ["[dry-run 停止门] 未提供人脸源", _TRACEBACK], False, "stopped", "离线演练停止"),
+    (1, ["[业务拒绝] 旧提示"], True, "stopped", "用户手动停止"),
+    (1, [_TRACEBACK, "FileNotFoundError: 没有可用的 JSON 任务表：tasks"],
+     False, "failed", "未找到可用的 JSON 任务表"),
+    (1, [_TRACEBACK, "FileNotFoundError: 配置文件不存在: config.ini"],
+     False, "failed", "未找到运行配置文件"),
+    (1, [_TRACEBACK, "ModuleNotFoundError: No module named 'example'"],
+     False, "failed", "当前 Python 环境缺少依赖"),
+    (1, [_TRACEBACK, "RuntimeError: unexpected"], False, "failed", "脚本发生未处理异常"),
+    (7, ["提示：这不是 [失败] 终止标记"], False, "failed", "进程异常退出（退出码 7）"),
+    (1, ["[dry-run 完成] 已完成演练", _TRACEBACK], False, "failed", "脚本发生未处理异常"),
+    (0, ["[dry-run 完成] 已完成演练"], False, "done", "离线演练完成（未验证服务端结果）"),
+    (0, [], False, "done", "正常结束"),
+])
+def test_run_outcome_matches_terminal_evidence(rc, lines, manual, status, reason):
+    actual_status, verdict = w._run_outcome(rc, lines, stopped_by_user=manual)
+    assert actual_status == status
+    assert verdict.startswith(reason)
+    if "查记录" in verdict:
+        assert "example.test" not in verdict

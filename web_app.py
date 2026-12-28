@@ -328,6 +328,64 @@ def _reader(run_id: str, stream) -> None:
                 _trim_lines(run)
 
 
+def _run_outcome(rc: int, lines: List[str], *, stopped_by_user: bool = False) -> tuple[str, str]:
+    """按退出码和 CLI 的终止日志归因，不把通用失败标记当作网络故障。"""
+    if stopped_by_user:
+        return "stopped", "用户手动停止"
+
+    stops = {
+        "[dry-run 停止门]": "离线演练停止：任务要求人脸核验，未提供人脸源",
+        "[业务拒绝]": "服务端明确拒绝了本次请求，具体原因见运行输出",
+        "[人脸停止]": "人脸核验未确认，运行已停止",
+        "[停止]": "运行按策略停止，具体原因见运行输出",
+    }
+    unknown_prefix = "[失败] 请求结果可能未定（状态未知）"
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index]
+        marker, bracket, detail = line.partition("]")
+        marker += bracket
+        detail = detail.lstrip()
+        if marker in stops:
+            return "stopped", stops[marker]
+        if marker != "[失败]":
+            continue
+        if line.startswith(unknown_prefix):
+            continue  # 这是处置提示，具体错误在上一行。
+        if detail.startswith(("照片源预检失败", "照片源文件不存在")):
+            return "failed", "人脸照片未通过本地预检，详见运行输出"
+        if detail.startswith(("视频源预检失败", "视频源文件不存在")):
+            return "failed", "视频未通过本地预检，详见运行输出"
+        if index + 1 < len(lines) and lines[index + 1].startswith(unknown_prefix):
+            if detail.startswith("HTTP -1 @ "):
+                return "failed", "网络传输失败，请求结果未确认；请先查记录，勿直接重试"
+            http = re.match(r"HTTP ([1-5]\d{2}) @ ", detail)
+            if http:
+                return "failed", f"收到 HTTP {http[1]}，请求结果未确认；请先查记录"
+            if detail:
+                return "failed", "响应无法解析或内容不符合预期；请先查记录，勿直接重试"
+        return "failed", "运行报错，具体原因见运行输出中的 [失败] 日志"
+
+    if rc == 0:
+        if any(line.startswith("[dry-run 完成]") for line in lines):
+            return "done", "离线演练完成（未验证服务端结果）"
+        return "done", "正常结束"
+
+    # 预检和导入可能在 CLI 的异常处理范围之外，查看最后一段 Traceback。
+    for line in reversed(lines):
+        if line == "Traceback (most recent call last):":
+            return "failed", "脚本发生未处理异常，详见运行输出末尾的 Traceback"
+        if line.startswith("FileNotFoundError: 没有可用的 JSON 任务表"):
+            return "failed", "未找到可用的 JSON 任务表"
+        if line.startswith("FileNotFoundError: 配置文件不存在"):
+            return "failed", "未找到运行配置文件"
+        if line.startswith("ModuleNotFoundError: "):
+            return "failed", "当前 Python 环境缺少依赖，模块名见运行输出"
+
+    if any(line.startswith(unknown_prefix) for line in lines):
+        return "failed", "请求结果未确认，日志未保留具体错误；请先查记录"
+    return "failed", f"进程异常退出（退出码 {rc}），日志未指出具体原因"
+
+
 def _watcher(run_id: str, reader=None) -> None:
     """后台线程：等进程结束，判定结果。"""
     run = RUNS.get(run_id)
@@ -339,46 +397,12 @@ def _watcher(run_id: str, reader=None) -> None:
         reader.join()
     run["returncode"] = rc
     run["ended"] = time.time()
-    tail = "\n".join(run["lines"][-40:])
-
-    # 从输出里识别项目自己打印的终止原因。要区分两类：
-    #   (a) 项目**按策略主动停止**（业务拒绝/人脸核验/输入预检）——不是脚本崩溃，
-    #       是它拒绝在条件不满足时继续，退出码非 0 属预期行为；
-    #   (b) 真正的脚本异常（Traceback 且没有上面的策略标记）。
-    POLICY_STOP = (
-        ("[dry-run 停止门]", "按策略停止：任务要求人脸核验，但未提供人脸源"),
-        ("[业务拒绝]", "服务端业务拒绝"),
-        ("[人脸停止]", "人脸窗口未确认"),
-        ("[停止]", "按策略停止"),
-        ("[失败]", "结果未知/解码失败"),
-        ("照片源预检失败", "人脸照片未通过预检"),
-        ("视频源预检失败", "视频未通过预检"),
-    )
-    for key, label in POLICY_STOP:
-        if key in tail:
-            run["verdict"] = label
-            run["policy_stop"] = True
-            break
-    if not run.get("verdict"):
-        if "offline_client_compatibility" in tail:
-            run["verdict"] = "离线演练完成"
-        elif "Traceback" in tail:
-            run["verdict"] = "脚本异常（见输出末尾 Traceback）"
-        elif rc == 0:
-            run["verdict"] = "正常结束"
-
-    # 状态：用户手动停止 > 按策略停止 > 退出码
-    if run.get("stopped_by_user"):
-        run["status"] = "stopped"
-    elif run.get("policy_stop"):
-        run["status"] = "stopped"
-    elif rc == 0:
-        run["status"] = "done"
-    else:
-        run["status"] = "failed"
+    tail_lines = run["lines"][-40:]
+    status, verdict = _run_outcome(rc, tail_lines, stopped_by_user=bool(run.get("stopped_by_user")))
+    run.update(status=status, verdict=verdict)
     try:
         if run.get("mode") != "dry" and run.get("node_id"):
-            if node_manager.is_http_405_error(tail):
+            if node_manager.is_http_405_error("\n".join(tail_lines)):
                 node_manager.record_node_405(run["node_id"], "运行日志捕获 HTTP 405")
             elif run["status"] == "done":
                 node_manager.record_node_ok(run["node_id"])
@@ -692,7 +716,8 @@ def start_run(opts: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 proc.kill()
                 proc.wait(timeout=5)
-                run.update(status="failed", ended=time.time(), returncode=proc.returncode)
+                run.update(status="failed", verdict="进程监控未启动，已终止本次运行",
+                           ended=time.time(), returncode=proc.returncode)
                 _cleanup_task_pick(pick_dir)
             except (OSError, subprocess.TimeoutExpired):
                 app.logger.exception("无法确认进程已终止")
