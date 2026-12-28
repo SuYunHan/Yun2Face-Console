@@ -319,6 +319,8 @@ sudo journalctl -u yunfornewversion-web.service -f
 
 systemd 服务在 `127.0.0.1:8765` 运行 Flask API 和定时调度器。Nginx 从 `web/` 提供静态页面，并将 `/api/` 请求转发给后端。运行日志写入 `web_data/runs`。配置示例见 [部署文档](deploy/README.md)。
 
+「运行控制」会根据本次进程的退出码和日志区分手动停止、服务端拒绝、本地预检失败、网络或响应异常，以及未处理的脚本异常。网络中断、HTTP 异常或响应解析失败不代表服务端未处理请求；先核对记录再决定是否重试。日志没有足够证据时，只报告退出码，不猜测原因。点击对应实例可查看运行输出。
+
 ## 常见问题
 
 **1. `传输失败(结果未知，勿自动重发)` / `Max retries exceeded … SSLEOFError` / `RemoteDisconnected`**
